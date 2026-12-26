@@ -188,7 +188,7 @@ function containsApiKeyInString(value: string, apiKey: string, stack: ValueWorkI
         stack.push({ value: parsed, jsonAncestors: new Set(jsonAncestors).add(current) });
         return false;
       } catch {
-        // Decoding below may make the input valid; malformed JSON-like input will fail closed.
+        // A title may start with a quote or bracket. Still inspect any escapes below.
       }
     }
     let next = current;
@@ -199,26 +199,14 @@ function containsApiKeyInString(value: string, apiKey: string, stack: ValueWorkI
     }
     if (next === current) {
       try {
-        next = decodeURIComponent(current.replace(/\+/g, " "));
+        // Keep literal percent signs in titles while decoding real escapes in the same string.
+        next = decodeURIComponent(current.replace(/\+/g, " ").replace(/%(?![0-9a-f]{2})/gi, "%25"));
       } catch {
         return true;
       }
     }
-    if (next === current && looksLikeJson(current)) {
-      try {
-        const parsed: unknown = JSON.parse(current);
-        if (typeof parsed === "string") {
-          if (parsed === current) return true;
-          next = parsed;
-        } else {
-          stack.push({ value: parsed, jsonAncestors: new Set(jsonAncestors).add(current) });
-          return false;
-        }
-      } catch {
-        return true;
-      }
-    }
-    if (next === current) return false;
+    // JSON was already checked above. Reject unresolved escapes and malformed objects.
+    if (next === current) return current.includes("\\") || current.trimStart().startsWith("{");
     current = next;
   }
 }

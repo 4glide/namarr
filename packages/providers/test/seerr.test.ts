@@ -1071,6 +1071,27 @@ describe("Seerr: Katalog und externe Kennungen", () => {
     results: Record<string, unknown>[];
   };
 
+  it.each(['"Film" und seine Geschichte', "[Focus]", "100% Action"])(
+    "behält die ganze Trefferliste bei Satzzeichen im Nebentreffer %s",
+    async (title) => {
+      const fixture = seerrFixture<SearchFixture>("search");
+      const movie = fixture.results[0]!;
+      fixture.results = [movie, { ...movie, id: 42, title, originalTitle: title }];
+      fixture.totalResults = 2;
+      fixture.totalPages = 1;
+      const { mapper } = mappingHarness(() => json(fixture));
+      const results = await settle(mapper.search("movie", "Dune", { language: "de-DE" }));
+      expect(results.map((result) => result.title)).toEqual([movie.title, title]);
+    },
+  );
+
+  it("blockiert kodierte Schlüssel auch neben einem wörtlichen Prozentzeichen", async () => {
+    const fixture = seerrFixture<SearchFixture>("search");
+    fixture.results[0]!.title = `100% [${encodeURIComponent(unicodeEscape(KEY))}]`;
+    const { mapper } = mappingHarness(() => json(fixture));
+    expect(await settleError(mapper.search("movie", "Dune", { language: "de-DE" }))).toMatchObject({ category: "invalid-data" });
+  });
+
   it("behält Filme beider Jahrgänge und filtert gemischte Ergebnisse ohne Jahresfilter", async () => {
     const fixture = seerrFixture<SearchFixture>("search");
     fixture.results[0]!.apiKey = KEY;
