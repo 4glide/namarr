@@ -27,10 +27,26 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
       }
     },
   });
-  const seerrCheck = check.isPending ? "pending" : (check.data ?? "idle");
+  const changed = !!seerrToken || seerrUrl !== savedUrl;
+  const result = check.data;
   const seerr = initial.seerr;
   const seerrDiagnosticMessage =
     seerr.diagnostic?.category === "credentials" ? m.settings_error_seerrToken() : m.settings_error_seerrDestination();
+
+  const http = initial.seerrUrlOverride ? seerr.transport === "internal-http" : /^http:\/\//i.test(seerrUrl.trim());
+  const tokenHint = initial.seerrTokenOverride ? m.settings_seerrServerToken() : m.settings_seerrKeyHint();
+
+  function statusText() {
+    if (changed) {
+      if (seerrToken === "-" && initial.hasSeerrToken) return m.settings_seerrRemoving();
+      if (!initial.seerrUrlOverride && !seerrUrl.trim()) return m.settings_seerrEnterUrl();
+      if (!initial.seerrTokenOverride && !initial.hasSeerrToken && (!seerrToken || seerrToken === "-")) return m.settings_seerrEnterToken();
+      return m.settings_seerrApply();
+    }
+    if (check.isPending) return m.settings_seerrTesting();
+    if (!result) return m.settings_seerrNotTested();
+    return result.ok ? m.settings_seerrTested({ version: result.version }) : localize(result.reason);
+  }
 
   return (
     <div data-testid="seerr-settings" className="flex flex-col gap-3">
@@ -43,6 +59,8 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
             <input
               id="s-seerr-url"
               type="url"
+              placeholder="https://seerr.example.net"
+              aria-describedby={initial.seerrUrlOverride ? "seerr-url-override" : undefined}
               autoComplete="off"
               autoCapitalize="off"
               spellCheck={false}
@@ -60,9 +78,10 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
             <input
               id="s-seerr-token"
               type="password"
+              aria-describedby="seerr-token-help"
               autoComplete="off"
               className={inputClass}
-              placeholder={initial.hasSeerrToken ? "••••" : m.settings_tokenOptional()}
+              placeholder={initial.hasSeerrToken ? "••••" : tokenHint}
               value={seerrToken}
               onChange={(e) => {
                 setSeerrToken(e.target.value);
@@ -74,7 +93,7 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
         <div className="shrink-0">
           <Button
             onClick={() => check.mutate()}
-            disabled={seerrCheck === "pending" || !!seerrToken || seerrUrl !== savedUrl}
+            disabled={check.isPending || changed}
             aria-busy={check.isPending}
             aria-describedby="seerr-test-status"
           >
@@ -82,21 +101,28 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
           </Button>
         </div>
       </div>
-      <p className="m-0 text-xs text-muted">{m.settings_seerrApply()}</p>
-      {initial.seerrUrlOverride && <p className="m-0 text-xs">{m.settings_seerrUrlOverride()}</p>}
-      {initial.seerrTokenOverride && <p className="m-0 text-xs">{m.settings_seerrTokenOverride()}</p>}
-      {initial.hasSeerrToken && (
-        <p className="m-0 text-xs" data-testid="seerr-stored-token">
-          {m.settings_keyStored({ masked: "••••" })}
+      {initial.seerrUrlOverride && (
+        <p id="seerr-url-override" className="m-0 text-xs">
+          {m.settings_seerrUrlOverride()}
         </p>
       )}
-      {seerr.state === "invalid" && (
+      <div id="seerr-token-help" className={initial.hasSeerrToken || initial.seerrTokenOverride ? "text-xs text-muted" : "sr-only"}>
+        {initial.seerrTokenOverride && <p className="m-0">{m.settings_seerrTokenOverride()}</p>}
+        {initial.hasSeerrToken ? (
+          <p className="m-0" data-testid="seerr-stored-token">
+            {m.settings_keyStored({ masked: "••••" })}
+          </p>
+        ) : (
+          !initial.seerrTokenOverride && tokenHint
+        )}
+      </div>
+      {!changed && seerr.state === "invalid" && (
         <div role="alert" className="text-sm" data-testid="seerr-setup-feedback">
           <p className="m-0">{m.seerr_test_setup()}</p>
           <p className="m-0">{seerrDiagnosticMessage}</p>
         </div>
       )}
-      {seerr.destination && seerr.transport === "internal-http" && (
+      {http && (
         <p role="alert" className="m-0 text-sm">
           {m.settings_seerrCleartext()}
         </p>
@@ -106,16 +132,10 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
         role="status"
         aria-live="polite"
         aria-label={m.settings_seerrTestStatus()}
-        data-stage={seerrCheck !== "idle" && seerrCheck !== "pending" && !seerrCheck.ok ? seerrCheck.stage : undefined}
-        className={cx("text-[13px]", typeof seerrCheck === "string" ? "text-muted" : seerrCheck.ok ? "text-ok" : "text-danger")}
+        data-stage={result && !result.ok ? result.stage : undefined}
+        className={cx("text-[13px]", !result ? "text-muted" : result.ok ? "text-ok" : "text-danger")}
       >
-        {seerrCheck === "pending"
-          ? m.settings_seerrTesting()
-          : seerrCheck === "idle"
-            ? m.settings_seerrNotTested()
-            : seerrCheck.ok
-              ? m.settings_seerrTested({ version: seerrCheck.version })
-              : localize(seerrCheck.reason)}
+        {statusText()}
       </div>
     </div>
   );

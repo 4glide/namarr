@@ -148,5 +148,5 @@ test("Seerr: Ein laufender Test passt aufs Handy und seine Antwort gilt nur bis 
   pending.resolve();
   await (await reply).finished();
   await page.waitForLoadState("networkidle");
-  await expect(status).toHaveText("Noch nicht getestet.");
+  await expect(status).toContainText("Änderungen speichern");
 });
