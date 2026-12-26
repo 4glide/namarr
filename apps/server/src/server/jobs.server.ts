@@ -603,7 +603,12 @@ export class JobService {
       onProgress,
       onError: (e, title, kind) => {
         error ??= e;
-        if ((e as Error).message === REMATCH_REQUIRED || (kind !== "album" && (provider.nameFor?.(kind) ?? provider.name) === "seerr"))
+        // The workbench keeps successful matches. A failed lookup stays in review with no target.
+        // Never continue across a source change or let automation act on a partial Seerr batch.
+        if (
+          (e as Error).message === REMATCH_REQUIRED ||
+          (job.kind !== "manual" && kind !== "album" && (provider.nameFor?.(kind) ?? provider.name) === "seerr")
+        )
           blockingError ??= e;
         this.deps.log.error({ err: e, jobId: job.id, title }, "Metadata source did not answer");
       },

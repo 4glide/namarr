@@ -41,8 +41,10 @@ namarr only reads the catalogue. It never requests media, approves downloads or 
   explicitly reports image caching disabled does namarr try `https://image.tmdb.org/t/p/w185/` directly.
   Neither image request carries the Seerr key. An unavailable image leaves a tile with initials.
 
-If a required lookup fails, check the [connection test](installation.md#seerr-optional) and create a fresh
-preview once the source answers again. namarr does not substitute a different metadata provider.
+If a Seerr search fails in the workbench, successful matches remain in the preview. Files affected by the
+failed search wait for review. If all searches fail or the source changes, create a fresh preview after
+checking the [connection](installation.md#seerr-optional). Automated jobs still stop on a Seerr search
+failure. namarr does not substitute a different metadata provider.
 
 **Undo and cleanup:** for Seerr matches, namarr leaves newly created destination folders in place on rollback
 or undo. Another process may have replaced a folder at the same path. Check the paths reported in the job

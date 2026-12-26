@@ -139,6 +139,43 @@ async function analyzed(extra: Partial<JobConfig> = {}, kind: "manual" | "watch"
 }
 
 describe("JobService: Analyse", () => {
+  it("behält in der Werkbank die übrigen Filmtreffer, wenn eine Seerr-Suche fehlschlägt", async () => {
+    const titles = ["Alpha (2013)", "Bravo (2002)", "Charlie (2018)"];
+    for (const title of titles) await touch(`movies/${title}/${title}.mkv`);
+    const provider = syntheticSeries("seerr", []).provider;
+    provider.searchMovie = async (title, opts) => {
+      if (title === "Bravo") throw new Error("synthetic Seerr outage");
+      return [
+        {
+          kind: "movie",
+          provider: "seerr",
+          id: title === "Alpha" ? "42" : "43",
+          title,
+          year: opts?.year,
+          poster: "/api/seerr-poster?file=sample.jpg",
+        },
+      ];
+    };
+    setSettings(db, { movieProvider: "seerr" });
+    jobs = new JobService({ db, bus, provider: () => provider, log, notify });
+    const job = await jobs.create({ paths: [path.join(tmp, "movies")], config: config({ template: { movie: "{n} ({y})" } }) });
+    await jobs.idle();
+    const rows = allItems(db, job.id);
+    expect(
+      rows
+        .filter((row) => row.matchJson?.best?.poster)
+        .map((row) => row.matchJson?.best?.title)
+        .sort(),
+    ).toEqual(["Alpha", "Charlie"]);
+    expect(getJob(db, job.id)?.status).toBe("ready");
+    expect(rows.find((row) => row.sourcePath.endsWith("Bravo (2002).mkv"))).toMatchObject({
+      state: "needs_review",
+      targetPath: null,
+      matchJson: { sourceFailed: true },
+    });
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+  });
+
   it("{imdb} im Template: die IDs kommen einmal pro Titel aus den Details", async () => {
     const { by } = await analyzed({ template: { episode: "{n} [imdbid-{imdb}]/{s00e00}" } });
     expect(by("Severance.S02E01.German.DL.1080p.WEB.h264-GRP.mkv").targetPath).toBe(
