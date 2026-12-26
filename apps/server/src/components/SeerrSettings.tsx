@@ -7,6 +7,7 @@ import type { SeerrCheckResult } from "~/server/seerr-check.server";
 import { Button, cx, Field, inputClass } from "./ui";
 
 type Props = {
+  saving: boolean;
   initial: Pick<Awaited<ReturnType<typeof getSettingsFn>>, "seerr" | "hasSeerrToken" | "seerrUrlOverride" | "seerrTokenOverride">;
   seerrUrl: string;
   savedUrl: string;
@@ -15,7 +16,7 @@ type Props = {
   setSeerrToken: (value: string) => void;
 };
 
-export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeerrUrl, setSeerrToken }: Props) {
+export function SeerrSettings({ saving, initial, seerrUrl, savedUrl, seerrToken, setSeerrUrl, setSeerrToken }: Props) {
   const localize = useLocalize();
   const check = useMutation({
     mutationFn: async (): Promise<SeerrCheckResult> => {
@@ -58,6 +59,7 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
           <Field label={m.settings_seerrUrl()} htmlFor="s-seerr-url">
             <input
               id="s-seerr-url"
+              readOnly={saving}
               type="url"
               placeholder="https://seerr.example.net"
               aria-describedby={initial.seerrUrlOverride ? "seerr-url-override" : undefined}
@@ -77,6 +79,7 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
           <Field label={m.settings_seerrToken()} htmlFor="s-seerr-token">
             <input
               id="s-seerr-token"
+              readOnly={saving}
               type="password"
               aria-describedby="seerr-token-help"
               autoComplete="off"
@@ -93,7 +96,7 @@ export function SeerrSettings({ initial, seerrUrl, savedUrl, seerrToken, setSeer
         <div className="shrink-0">
           <Button
             onClick={() => check.mutate()}
-            disabled={check.isPending || changed}
+            disabled={saving || check.isPending || changed}
             aria-busy={check.isPending}
             aria-describedby="seerr-test-status"
           >

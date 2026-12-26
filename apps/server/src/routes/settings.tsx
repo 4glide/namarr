@@ -238,6 +238,7 @@ function SettingsPage() {
             </Field>
           </div>
           <SeerrSettings
+            saving={save.isPending}
             initial={initial}
             seerrUrl={seerrUrl}
             seerrToken={seerrToken}

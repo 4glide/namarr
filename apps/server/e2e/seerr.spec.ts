@@ -791,7 +791,20 @@ test("Seerr: Speichern aktiviert und wechselt den Schlüssel ohne Neustart, Entf
     await expect(status).toContainText("API-Token eingeben");
     await token.fill(SEERR_KEY);
     await expect(status).toContainText("Änderungen speichern");
-    await save(SEERR_KEY);
+    const pending = Promise.withResolvers<void>();
+    await page.route("**/_serverFn/**", async (route) => {
+      if (route.request().method() === "POST") await pending.promise;
+      await route.continue();
+    });
+    try {
+      await page.getByRole("button", { name: "Speichern" }).click();
+      await expect(token).not.toBeEditable();
+      await expect(panel.getByLabel("Seerr-IP/URL")).not.toBeEditable();
+    } finally {
+      pending.resolve();
+    }
+    await expect(token).toHaveValue("");
+    await check.click();
     await expect(status).toContainText("Verbindungstest erfolgreich");
     expect(requests.at(-1)?.key).toBe(SEERR_KEY);
     await expect(token).toHaveAccessibleDescription(/Leer lassen/);
