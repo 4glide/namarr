@@ -6,7 +6,13 @@ services:
     environment:
       PUID: 1000
       PGID: 1000
+      # Optional Seerr metadata; see docs/installation.md#seerr-optional.
+      # Uncomment both settings and the matching read-only mount below together.
+      # NAMARR_SEERR_URL: http://seerr:8686 # trusted internal service, without /api/v1
+      # NAMARR_SEERR_API_KEY_FILE: /run/secrets/seerr-api-key
     volumes:
       - ./config:/config
       - /mnt/data:/data # downloads and library; separate mounts work too (see docs/installation.md)
+      # Optional read-only key outside the configuration and media mounts.
+      # - ./seerr-api-key:/run/secrets/seerr-api-key:ro
     restart: unless-stopped

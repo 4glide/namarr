@@ -22,6 +22,7 @@ import { Route as ApiEventsRouteImport } from './routes/api/events'
 import { Route as ApiHealthRouteImport } from './routes/api/health'
 import { Route as ApiJobsRouteImport } from './routes/api/jobs'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
+import { Route as ApiSeerrPosterRouteImport } from './routes/api/seerr-poster'
 import { Route as JobsJobIdRouteImport } from './routes/jobs.$jobId'
 import { Route as ApiJobsJobIdRouteImport } from './routes/api/jobs.$jobId'
 
@@ -90,6 +91,11 @@ const ApiMcpRoute = ApiMcpRouteImport.update({
   path: '/api/mcp',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSeerrPosterRoute = ApiSeerrPosterRouteImport.update({
+  id: '/api/seerr-poster',
+  path: '/api/seerr-poster',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const JobsJobIdRoute = JobsJobIdRouteImport.update({
   id: '/jobs/$jobId',
   path: '/jobs/$jobId',
@@ -115,6 +121,7 @@ export interface FileRoutesByFullPath {
   '/api/health': typeof ApiHealthRoute
   '/api/jobs': typeof ApiJobsRouteWithChildren
   '/api/mcp': typeof ApiMcpRoute
+  '/api/seerr-poster': typeof ApiSeerrPosterRoute
   '/jobs/$jobId': typeof JobsJobIdRoute
   '/api/jobs/$jobId': typeof ApiJobsJobIdRoute
 }
@@ -132,6 +139,7 @@ export interface FileRoutesByTo {
   '/api/health': typeof ApiHealthRoute
   '/api/jobs': typeof ApiJobsRouteWithChildren
   '/api/mcp': typeof ApiMcpRoute
+  '/api/seerr-poster': typeof ApiSeerrPosterRoute
   '/jobs/$jobId': typeof JobsJobIdRoute
   '/api/jobs/$jobId': typeof ApiJobsJobIdRoute
 }
@@ -150,6 +158,7 @@ export interface FileRoutesById {
   '/api/health': typeof ApiHealthRoute
   '/api/jobs': typeof ApiJobsRouteWithChildren
   '/api/mcp': typeof ApiMcpRoute
+  '/api/seerr-poster': typeof ApiSeerrPosterRoute
   '/jobs/$jobId': typeof JobsJobIdRoute
   '/api/jobs/$jobId': typeof ApiJobsJobIdRoute
 }
@@ -169,6 +178,7 @@ export interface FileRouteTypes {
     | '/api/health'
     | '/api/jobs'
     | '/api/mcp'
+    | '/api/seerr-poster'
     | '/jobs/$jobId'
     | '/api/jobs/$jobId'
   fileRoutesByTo: FileRoutesByTo
@@ -186,6 +196,7 @@ export interface FileRouteTypes {
     | '/api/health'
     | '/api/jobs'
     | '/api/mcp'
+    | '/api/seerr-poster'
     | '/jobs/$jobId'
     | '/api/jobs/$jobId'
   id:
@@ -203,6 +214,7 @@ export interface FileRouteTypes {
     | '/api/health'
     | '/api/jobs'
     | '/api/mcp'
+    | '/api/seerr-poster'
     | '/jobs/$jobId'
     | '/api/jobs/$jobId'
   fileRoutesById: FileRoutesById
@@ -221,6 +233,7 @@ export interface RootRouteChildren {
   ApiHealthRoute: typeof ApiHealthRoute
   ApiJobsRoute: typeof ApiJobsRouteWithChildren
   ApiMcpRoute: typeof ApiMcpRoute
+  ApiSeerrPosterRoute: typeof ApiSeerrPosterRoute
   JobsJobIdRoute: typeof JobsJobIdRoute
 }
 
@@ -317,6 +330,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiMcpRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/seerr-poster': {
+      id: '/api/seerr-poster'
+      path: '/api/seerr-poster'
+      fullPath: '/api/seerr-poster'
+      preLoaderRoute: typeof ApiSeerrPosterRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/jobs/$jobId': {
       id: '/jobs/$jobId'
       path: '/jobs/$jobId'
@@ -359,6 +379,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiHealthRoute: ApiHealthRoute,
   ApiJobsRoute: ApiJobsRouteWithChildren,
   ApiMcpRoute: ApiMcpRoute,
+  ApiSeerrPosterRoute: ApiSeerrPosterRoute,
   JobsJobIdRoute: JobsJobIdRoute,
 }
 export const routeTree = rootRouteImport

@@ -4,9 +4,10 @@ import * as path from "node:path";
 import * as zlib from "node:zlib";
 import { msg, parse } from "@namarr/core";
 import { createWatchFolder, type Db, DEFAULT_SETTINGS, getSettings, listJobs, openDatabase, type Settings, setSettings } from "@namarr/db";
-import { DemoProvider } from "@namarr/providers";
+import { DemoProvider, MemoryCache, SeerrClient } from "@namarr/providers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localizeIn } from "~/lib/i18n";
+import { relaySeerrPoster, SEERR_POSTER_MAX_BYTES, validSeerrPosterBasename } from "~/routes/api/seerr-poster";
 import { isAuthenticated, isPublicPath, loginThrottle, PEER_HEADER, tagPeer } from "~/server/auth.server";
 import { browseFolder } from "~/server/commands.server";
 import { assertSafeBinding, isTrustedProxy, readEnv } from "~/server/env.server";
@@ -26,6 +27,7 @@ import { forbiddenFolder, hiddenInBrowser, pathsOutsideRoots } from "~/server/pa
 import { type Runtime, seedFolders } from "~/server/runtime.server";
 import { accepts, compressAnswer, precompress, staticFiles } from "~/server/static.server";
 import { isCandidate, WatchService } from "~/server/watch.server";
+import { resetSeerrClientRegistry } from "../../../packages/providers/src/seerr/client.ts";
 
 describe("Umgebung und Bindung", () => {
   it("liest Variablen mit sicheren Defaults", () => {
@@ -270,7 +272,7 @@ describe("Benachrichtigungen und Library-Refresh", () => {
     await afterExecution(settings, { jobId: 1, done: 1, failed: 0, skipped: 0, source: "/x" }, log, fetchImpl);
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(log.mock.calls.map((c) => c[0])).toEqual(
-      expect.arrayContaining(["Notification failed: jf:8096", "Notification failed: hook.example HTTP 500"]),
+      expect.arrayContaining(["Notification failed: network", "Notification failed: HTTP 500"]),
     );
   });
 
@@ -676,12 +678,189 @@ describe("Library-Refresh: Verbindung testen", () => {
     const refused = async () => {
       throw Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
     };
-    expect(de(await checkLibrary(target, refused))).toContain("jf:8096 ist nicht erreichbar (ECONNREFUSED)");
+    expect(de(await checkLibrary(target, refused))).toBe(
+      "Der Medienserver ist nicht erreichbar. Prüfe Adresse und Port, und ob der namarr-Container den Server erreichen kann.",
+    );
     const bun = async () => {
       throw Object.assign(new Error("Unable to connect"), { code: "ConnectionRefused" });
     };
-    expect(de(await checkLibrary(target, bun))).toContain("(ConnectionRefused)");
+    expect(de(await checkLibrary(target, bun))).toBe(
+      "Der Medienserver ist nicht erreichbar. Prüfe Adresse und Port, und ob der namarr-Container den Server erreichen kann.",
+    );
     expect(de(await checkLibrary({ ...target, url: "jf" }, json({})))).toBe("Ungültige URL, z. B. http://jellyfin:8096");
+  });
+});
+
+describe("Seerr-Poster", () => {
+  const token = "w5-poster-namarr-token";
+  const seerrKey = "W5-POSTER-SYNTHETIC-KEY";
+  const databases: Db[] = [];
+  let sequence = 0;
+
+  afterEach(() => {
+    for (const database of databases.splice(0)) database.$client.close();
+    resetSeerrClientRegistry();
+    vi.restoreAllMocks();
+  });
+
+  function harness(handler: (url: string, init: RequestInit) => Response | Promise<Response>) {
+    const calls: { url: string; headers: Headers; init: RequestInit }[] = [];
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      calls.push({ url, headers: new Headers(init?.headers), init: init ?? {} });
+      return handler(url, init ?? {});
+    }) as typeof fetch;
+    const client = new SeerrClient({
+      baseUrl: `https://w5-poster-${++sequence}.test/base`,
+      apiKey: seerrKey,
+      cache: new MemoryCache(),
+      fetch: fetchImpl,
+    });
+    const db = openDatabase(":memory:");
+    databases.push(db);
+    const rt = {
+      db,
+      env: readEnv({ NAMARR_TOKEN: token }),
+      seerrClient: client,
+      seerrStatus: { configured: true, available: true, state: "configured", destination: client.baseUrl, transport: "https" },
+    } as unknown as Runtime;
+    return { rt, client, calls };
+  }
+
+  const request = (file = "poster.png", authenticated = true) =>
+    new Request(`http://namarr/api/seerr-poster?file=${encodeURIComponent(file)}`, {
+      headers: authenticated ? { authorization: `Bearer ${token}` } : {},
+    });
+  const image = (bytes: Uint8Array, type: string, status = 200) =>
+    new Response(bytes.buffer as ArrayBuffer, { status, headers: { "content-type": type } });
+  const disabledCache = () =>
+    new Response(JSON.stringify({ message: "Image caching is disabled." }), {
+      status: 404,
+      headers: { "content-type": "application/json" },
+    });
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3]);
+
+  it("weist anonyme und fehlerhafte Anfragen vor dem Abruf ab", async () => {
+    const { rt, calls } = harness(() => image(png, "image/png"));
+    expect((await relaySeerrPoster(request("poster.png", false), rt)).status).toBe(401);
+    for (const file of ["", "../secret", "/etc/passwd", "https://image.invalid/poster.jpg", "poster%2Fsecret", "..", "a..b"]) {
+      expect((await relaySeerrPoster(request(file), rt)).status).toBe(400);
+      expect(validSeerrPosterBasename(file)).toBe(false);
+    }
+    for (const url of [
+      "http://namarr/api/seerr-poster?file=poster.png&host=image.invalid",
+      "http://namarr/api/seerr-poster?file=poster.png&file=other.png",
+    ]) {
+      const response = await relaySeerrPoster(new Request(url, { headers: { authorization: `Bearer ${token}` } }), rt);
+      expect(response.status).toBe(400);
+    }
+    expect(calls).toHaveLength(0);
+
+    const db = openDatabase(":memory:");
+    databases.push(db);
+    const unconfigured = { db, env: readEnv({ NAMARR_TOKEN: token }) } as unknown as Runtime;
+    expect((await relaySeerrPoster(request(), unconfigured)).status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("liefert nur geprüfte JPEG-, PNG- und WebP-Bilder ohne Seerr-Schlüssel aus", async () => {
+    const samples = [
+      ["poster.jpg", new Uint8Array([0xff, 0xd8, 0xff, 0xd9]), "image/jpeg"],
+      ["poster.png", png, "image/png"],
+      ["poster.webp", new Uint8Array([0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50]), "image/webp"],
+    ] as const;
+    for (const [file, bytes, mime] of samples) {
+      const { rt, client, calls } = harness(() => image(bytes, mime));
+      const response = await relaySeerrPoster(request(file), rt);
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toBe(mime);
+      expect(response.headers.get("cache-control")).toContain("private");
+      expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+      expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+      expect(calls).toHaveLength(1);
+      expect(calls[0]!.url).toBe(`${client.baseUrl}/imageproxy/tmdb/t/p/w185/${file}`);
+      expect(calls[0]!.headers.get("X-Api-Key")).toBeNull();
+      expect(calls[0]!.init.redirect).toBe("manual");
+    }
+  });
+
+  it("fragt den festen TMDB-Host nur bei ausdrücklich deaktiviertem Bildcache ab", async () => {
+    const file = "pPHpeI2X1qEd1CS1SeyrdhZ4qnT.jpg";
+    const bytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+    const { rt, calls } = harness(disabledCache);
+    const tmdbCalls: { url: string; headers: Headers; init: RequestInit }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+      tmdbCalls.push({ url: input instanceof Request ? input.url : String(input), headers: new Headers(init?.headers), init: init ?? {} });
+      return image(bytes, "image/jpeg");
+    }) as typeof fetch);
+
+    const response = await relaySeerrPoster(request(file), rt);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("content-type")).toBe("image/jpeg");
+    expect(response.headers.get("cache-control")).toContain("private");
+    expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(new Uint8Array(await response.arrayBuffer())).toEqual(bytes);
+    expect(calls).toHaveLength(1);
+    expect(tmdbCalls).toHaveLength(1);
+    expect(tmdbCalls[0]!.url).toBe(`https://image.tmdb.org/t/p/w185/${file}`);
+    expect(tmdbCalls[0]!.headers.get("X-Api-Key")).toBeNull();
+    expect(tmdbCalls[0]!.headers.get("authorization")).toBeNull();
+    expect(tmdbCalls[0]!.init.redirect).toBe("manual");
+  });
+
+  it("verwendet bei sonstigen fehlenden Bildern den Platzhalter ohne TMDB-Anfrage", async () => {
+    const { rt, calls } = harness(
+      () => new Response(JSON.stringify({ message: "Not found" }), { status: 404, headers: { "content-type": "application/json" } }),
+    );
+    const tmdb = vi.spyOn(globalThis, "fetch");
+    expect((await relaySeerrPoster(request(), rt)).status).toBe(404);
+    expect(calls).toHaveLength(1);
+    expect(tmdb).not.toHaveBeenCalled();
+  });
+
+  it("prüft auch bei TMDB Weiterleitungen, Medientyp und Größe", async () => {
+    const tmdb = vi.spyOn(globalThis, "fetch");
+    const cases = [
+      { response: () => new Response(null, { status: 302, headers: { location: "https://other.invalid/" } }), status: 502 },
+      { response: () => image(png, "image/jpeg"), status: 502 },
+      { response: () => image(new Uint8Array(SEERR_POSTER_MAX_BYTES + 1), "image/png"), status: 413 },
+    ];
+    for (const testCase of cases) {
+      const { rt } = harness(disabledCache);
+      tmdb.mockImplementation((async () => testCase.response()) as unknown as typeof fetch);
+      expect((await relaySeerrPoster(request(), rt)).status).toBe(testCase.status);
+    }
+  });
+
+  it("verwirft Weiterleitungen, vorgetäuschte oder unbekannte Bildtypen und Bilder über 2 MiB", async () => {
+    const redirect = harness(() => new Response(null, { status: 302, headers: { location: "https://other.invalid/" } }));
+    expect((await relaySeerrPoster(request(), redirect.rt)).status).toBe(502);
+    expect(redirect.calls).toHaveLength(1);
+
+    const spoofed = harness(() => image(png, "image/jpeg"));
+    expect((await relaySeerrPoster(request(), spoofed.rt)).status).toBe(502);
+    const unsupported = harness(() => image(png, "text/html"));
+    expect((await relaySeerrPoster(request(), unsupported.rt)).status).toBe(502);
+
+    const oversizedBytes = new Uint8Array(SEERR_POSTER_MAX_BYTES + 1);
+    oversizedBytes.set(png);
+    const oversized = harness(() => image(oversizedBytes, "image/png"));
+    const response = await relaySeerrPoster(request(), oversized.rt);
+    expect(response.status).toBe(413);
+    expect(response.headers.get("content-type")).not.toBe("image/png");
+    expect(oversized.calls).toHaveLength(1);
+  });
+
+  it("erlaubt genau 2 MiB und bricht größere Datenströme ab", async () => {
+    const exactBytes = new Uint8Array(SEERR_POSTER_MAX_BYTES);
+    exactBytes.set(png);
+    const exact = harness(() => image(exactBytes, "image/png"));
+    expect((await relaySeerrPoster(request(), exact.rt)).status).toBe(200);
+
+    const tooLargeBytes = new Uint8Array(SEERR_POSTER_MAX_BYTES + 1);
+    tooLargeBytes.set(png);
+    const large = harness(() => image(tooLargeBytes, "image/png"));
+    expect((await relaySeerrPoster(request(), large.rt)).status).toBe(413);
   });
 });
 

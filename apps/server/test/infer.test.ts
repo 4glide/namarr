@@ -1,9 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { EpisodeInfo, MediaCandidate, MetadataProvider } from "@namarr/core";
 import { type Db, openDatabase, setSettings } from "@namarr/db";
 import { DemoProvider } from "@namarr/providers";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { libraryFormat, sampleFiles } from "~/server/infer.server";
 import type { Runtime } from "~/server/runtime.server";
 
@@ -95,6 +96,40 @@ describe("Format einer bestehenden Mediathek", () => {
       template: "{n}/Staffel {s00}/{n} - {s00e00}{?t} - {t}{/}",
     });
     expect(result.checks.map((c) => c.path)).toEqual(["Severance/Staffel 02/Severance - S02E04 - Woe's Hollow.mkv"]);
+  });
+
+  it("Die Formaterkennung behält deutsche Seerr-Folgentitel und externe IDs aus den Detaildaten", async () => {
+    const candidate: MediaCandidate = { provider: "seerr", id: "42", kind: "series", title: "Severance", year: 2022 };
+    const episodes: EpisodeInfo[] = [
+      { season: 2, episode: 1, title: "Eins auf Deutsch" },
+      { season: 2, episode: 2, title: "Zwei auf Deutsch" },
+    ];
+    const searchSeries = vi.fn(async (..._args: Parameters<MetadataProvider["searchSeries"]>) => [candidate]);
+    const details = vi.fn(async (..._args: Parameters<MetadataProvider["details"]>) => ({
+      ...candidate,
+      ids: { tmdb: "42", imdb: "tt42" },
+    }));
+    const episodeLookup = vi.fn(async (..._args: Parameters<MetadataProvider["episodes"]>) => episodes);
+    const provider: MetadataProvider = {
+      name: "seerr",
+      searchMovie: vi.fn(async () => []),
+      searchSeries,
+      details,
+      episodes: episodeLookup,
+    };
+    setSettings(db, { language: "de-DE", seriesProvider: "seerr", movieProvider: "tmdb" });
+    const chosen = await touch("tv/Severance (2022) [tt42]/Season 02/Severance (2022) - S02E01 - Eins auf Deutsch.mkv");
+    await touch("tv/Severance (2022) [tt42]/Season 02/Severance (2022) - S02E02 - Zwei auf Deutsch.mkv");
+    const runtime = { db, provider: () => provider } as unknown as Runtime;
+
+    const result = await libraryFormat(runtime, chosen);
+    expect(result).toMatchObject({ kind: "series", language: "de-DE", offline: false, matched: 2 });
+    expect(result.template).toContain("{imdb}");
+    expect(result.checks.every((check) => check.ok)).toBe(true);
+    expect(details).toHaveBeenCalled();
+    expect(details.mock.calls[0]?.[2]).toMatchObject({ language: "de-DE" });
+    expect(episodeLookup.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+    expect(searchSeries.mock.calls.every((call) => call[1]?.language === "de-DE")).toBe(true);
   });
 
   it("verständliche Fehler", async () => {

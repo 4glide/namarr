@@ -1,4 +1,5 @@
 import type { ButtonHTMLAttributes, ReactNode, Ref, SelectHTMLAttributes } from "react";
+import { useState } from "react";
 import { useLocalize } from "~/lib/i18n";
 import { useTitle } from "~/lib/title";
 import * as m from "~/paraglide/messages";
@@ -149,9 +150,19 @@ const POSTER_SIZES = { sm: [22, 32, "h-8 w-[22px]"], md: [44, 64, "h-16 w-11"], 
 /** Poster image, or a colored tile with initials like in the design. */
 export function Poster({ title, src, size = "md" }: { title?: string; src?: string; size?: "sm" | "md" | "lg" }) {
   const [width, height, dims] = POSTER_SIZES[size];
-  if (src)
+  // Remember the failed URL, not just a boolean: a later candidate with a new poster can load.
+  const [failedSrc, setFailedSrc] = useState<string>();
+  if (src && failedSrc !== src)
     return (
-      <img src={src} alt="" width={width} height={height} className={cx(dims, "flex-shrink-0 rounded-md object-cover")} loading="lazy" />
+      <img
+        src={src}
+        alt=""
+        width={width}
+        height={height}
+        className={cx(dims, "flex-shrink-0 rounded-md object-cover")}
+        loading="lazy"
+        onError={() => setFailedSrc(src)}
+      />
     );
   const t = title ?? "?";
   const initials =

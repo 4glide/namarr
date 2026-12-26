@@ -1,4 +1,7 @@
-import { readFileSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   addToInbox,
@@ -22,6 +25,7 @@ import {
   listOperations,
   listOverrides,
   listWatchFolders,
+  MOVIE_PROVIDERS,
   markUndone,
   migrateProfiles,
   openDatabase,
@@ -29,6 +33,7 @@ import {
   removeFromInbox,
   resolveFormats,
   resolveTargets,
+  SERIES_PROVIDERS,
   SqliteProviderCache,
   saveOverride,
   schema,
@@ -38,6 +43,7 @@ import {
 } from "../src/index.ts";
 
 const config: JobConfig = { mode: "media", action: "test", conflictPolicy: "skip" };
+const MIGRATIONS = fileURLToPath(new URL("../drizzle", import.meta.url));
 // Profiles are gone; their table stays until every installation took them over (migrateProfiles).
 const createLegacyProfile = (db: ReturnType<typeof openDatabase>, values: typeof schema.profiles.$inferInsert) =>
   db.insert(schema.profiles).values(values).returning().get();
@@ -69,6 +75,90 @@ describe("Migrationen", () => {
       "watch_folders",
     ]);
   });
+  it("behält bei der Aktualisierung ohne Seerr Quellen, Ordner, Aufträge, Verlauf und abweichende Zuordnungen", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "namarr-o01-upgrade-"));
+    try {
+      const old = path.join(directory, "drizzle");
+      cpSync(MIGRATIONS, old, { recursive: true });
+      const journal = JSON.parse(readFileSync(path.join(old, "meta/_journal.json"), "utf8"));
+      journal.entries = journal.entries.filter((entry: { tag: string }) => entry.tag < "0006");
+      writeFileSync(path.join(old, "meta/_journal.json"), JSON.stringify(journal));
+      const file = path.join(directory, "namarr.sqlite");
+      const before = openDatabase(file, { migrationsFolder: old });
+      setSettings(before, {
+        language: "en-US",
+        seriesProvider: "tvmaze",
+        movieProvider: "tvdb",
+        folders: [{ path: "/data", name: "data", kind: "folder" }],
+        defaultFormats: { series: "plex" },
+      });
+      const folder = createWatchFolder(before, {
+        name: "Legacy TV",
+        path: "/downloads/legacy",
+        targets: { series: "/media/legacy" },
+        options: { provider: "tvmaze", action: "copy" },
+        autoThreshold: 0.8,
+      });
+      const job = createJob(before, {
+        sourcePaths: ["/downloads/legacy/show.mkv"],
+        config: { ...config, provider: "tvmaze", action: "copy" },
+      });
+      const [item] = insertItems(before, [
+        {
+          jobId: job.id,
+          sourcePath: "/downloads/legacy/show.mkv",
+          targetPath: "/media/legacy/show.mkv",
+          state: "done",
+          matchJson: {
+            best: { provider: "tvmaze", id: "42", kind: "series", title: "Legacy Show" },
+            episodes: [],
+            alternatives: [],
+            confidence: 1,
+            reasons: [],
+          },
+        },
+      ]);
+      before.$client
+        .query("INSERT INTO operations (job_id, job_item_id, action, from_path, to_path, size, inode) VALUES (?, ?, 'copy', ?, ?, 1, 1)")
+        .run(job.id, item!.id, "/downloads/legacy/show.mkv", "/media/legacy/show.mkv");
+      before.$client.run(
+        "INSERT INTO match_overrides (pattern, provider, external_id, season_offset) VALUES ('Legacy Show', 'tvmaze', '42', 2)",
+      );
+      before.$client.close();
+
+      const after = openDatabase(file, { migrationsFolder: MIGRATIONS });
+      expect(getSettings(after)).toMatchObject({
+        language: "en-US",
+        seriesProvider: "tvmaze",
+        movieProvider: "tvdb",
+        defaultFormats: { series: "plex" },
+      });
+      expect(getSettings(after).folders).toEqual([{ path: "/data", name: "data", kind: "folder" }]);
+      expect(listWatchFolders(after)).toEqual([
+        expect.objectContaining({ id: folder.id, name: "Legacy TV", autoThreshold: 0.8, options: { provider: "tvmaze", action: "copy" } }),
+      ]);
+      expect(getJob(after, job.id)).toMatchObject({
+        sourcePaths: ["/downloads/legacy/show.mkv"],
+        config: { provider: "tvmaze", action: "copy" },
+      });
+      expect(getJob(after, job.id)!.config.sourceSnapshot).toBeUndefined();
+      expect(listOperations(after)).toEqual([
+        expect.objectContaining({ jobId: job.id, fromPath: "/downloads/legacy/show.mkv", toPath: "/media/legacy/show.mkv" }),
+      ]);
+      expect(listOverrides(after)).toEqual([
+        expect.objectContaining({ pattern: "Legacy Show", provider: "tvmaze", externalId: "42", seasonOffset: 2 }),
+      ]);
+      expect(getSettings(after).seriesProvider).not.toBe("seerr");
+      expect(getSettings(after).movieProvider).not.toBe("seerr");
+      after.$client.close();
+
+      const freshDefaults = fresh();
+      expect(getSettings(freshDefaults)).toMatchObject({ language: "de-DE", seriesProvider: "tmdb", movieProvider: "tmdb" });
+      freshDefaults.$client.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("Einstellungen", () => {
@@ -80,6 +170,31 @@ describe("Einstellungen", () => {
     expect(getSettings(db)).toMatchObject({ folders, tmdbApiKey: "abc", language: "de-DE" });
     setSettings(db, { tmdbApiKey: undefined });
     expect(getSettings(db).tmdbApiKey).toBeUndefined();
+  });
+});
+
+describe("Metadatenquellen", () => {
+  it("aktiviert Seerr nur auf Wunsch und speichert die Auftragsquellen als JSON", () => {
+    expect(SERIES_PROVIDERS).toEqual(["tmdb", "tvdb", "tvmaze", "anidb", "seerr"]);
+    expect(MOVIE_PROVIDERS).toEqual(["tmdb", "tvdb", "seerr"]);
+    const db = fresh();
+    expect(getSettings(db)).toMatchObject({ seriesProvider: "tmdb", movieProvider: "tmdb" });
+    setSettings(db, { seriesProvider: "tvmaze", movieProvider: "tvdb" });
+    expect(getSettings(db)).toMatchObject({ seriesProvider: "tvmaze", movieProvider: "tvdb", language: "de-DE" });
+    const sourceSnapshot = { movie: "seerr" as const, series: "tvmaze" as const };
+    const job = createJob(db, { sourcePaths: ["/data"], config: { ...config, sourceSnapshot } });
+    expect(getJob(db, job.id)!.config.sourceSnapshot).toEqual(sourceSnapshot);
+  });
+
+  it("verwendet in einer neuen Datenbank die voreingestellten Quellen und die Standardsprache", () => {
+    const db = fresh();
+    expect(getSettings(db)).toMatchObject({ seriesProvider: "tmdb", movieProvider: "tmdb", language: "de-DE" });
+  });
+
+  it("behält beim Wechsel der Serienquelle die Filmquelle und die Sprache bei", () => {
+    const db = fresh();
+    setSettings(db, { seriesProvider: "tvmaze" });
+    expect(getSettings(db)).toMatchObject({ seriesProvider: "tvmaze", movieProvider: "tmdb", language: "de-DE" });
   });
 });
 

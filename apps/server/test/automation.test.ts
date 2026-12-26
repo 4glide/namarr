@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { EpisodeInfo, MediaCandidate, MetadataProvider } from "@namarr/core";
 import {
+  allItems,
   createWatchFolder,
   type Db,
   getJob,
@@ -10,10 +12,11 @@ import {
   listInbox,
   listJobs,
   openDatabase,
+  saveOverride,
   setSettings,
 } from "@namarr/db";
 import { DemoProvider } from "@namarr/providers";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readEnv } from "~/server/env.server";
 import { EventBus } from "~/server/events.server";
 import { createHookJob, HookError, mapPath, readHookInput } from "~/server/hook.server";
@@ -59,6 +62,42 @@ async function touch(rel: string, content = rel) {
   await fs.mkdir(path.dirname(full), { recursive: true });
   await fs.writeFile(full, content);
   return full;
+}
+
+type SyntheticShow = { id: string; title: string; year: number; episodes: EpisodeInfo[] };
+
+/** Small provider double: search hits deliberately have no IDs until details enrich them. */
+function syntheticShows(shows: SyntheticShow[]) {
+  const candidate = (show: SyntheticShow): MediaCandidate => ({
+    provider: "seerr",
+    id: show.id,
+    kind: "series",
+    title: show.title,
+    year: show.year,
+  });
+  const searchSeries = vi.fn(async (...args: Parameters<MetadataProvider["searchSeries"]>) => {
+    const query = String(args[0]).toLowerCase();
+    const show = shows.find((entry) => entry.title.toLowerCase() === query);
+    return show ? [candidate(show)] : [];
+  });
+  const details = vi.fn(async (...args: Parameters<MetadataProvider["details"]>) => {
+    const show = shows.find((entry) => entry.id === String(args[1]));
+    if (!show) throw new Error(`unknown synthetic show ${String(args[1])}`);
+    return { ...candidate(show), ids: { tmdb: show.id, imdb: `tt${show.id}` } };
+  });
+  const episodeLookup = vi.fn(async (...args: Parameters<MetadataProvider["episodes"]>) => {
+    const show = shows.find((entry) => entry.id === String(args[0]));
+    if (!show) throw new Error(`unknown synthetic show ${String(args[0])}`);
+    return show.episodes;
+  });
+  const provider: MetadataProvider = {
+    name: "seerr",
+    searchMovie: vi.fn(async () => []),
+    searchSeries,
+    details,
+    episodes: episodeLookup,
+  };
+  return { provider, searchSeries, details, episodeLookup };
 }
 
 describe("Watch-Folder: Abgleich beim Start", () => {
@@ -140,6 +179,52 @@ describe("Watch-Folder: Abgleich beim Start", () => {
     expect(job).toMatchObject({ kind: "watch", watchFolderId: folder.id, status: "done" });
     expect(job!.config.formats).toEqual({ movie: "jellyfin", series: "plex", album: "jellyfin" });
     expect(await exists(path.join(tmp, "media/Severance (2022)/Season 02"))).toBe(true);
+  });
+
+  it("Die Ordnerüberwachung kopiert vollständige Seerr-Folgen und legt die unvollständige Doppelfolge zur Prüfung vor", async () => {
+    const catalogue = syntheticShows([
+      {
+        id: "42",
+        title: "Severance",
+        year: 2022,
+        episodes: [
+          { season: 2, episode: 1, title: "Eins" },
+          { season: 2, episode: 2, title: "Zwei" },
+        ],
+      },
+    ]);
+    jobs = new JobService({ db, bus: new EventBus(), provider: () => catalogue.provider, log, notify: async () => {} });
+    setSettings(db, { language: "de-DE", seriesProvider: "tmdb", movieProvider: "tmdb" });
+    const dl = path.join(tmp, "dl-seerr-watch");
+    const folder = createWatchFolder(db, {
+      name: "Seerr TV",
+      path: dl,
+      targets: { movie: path.join(tmp, "media"), series: path.join(tmp, "media") },
+      options: { provider: "seerr", action: "copy" },
+      autoThreshold: 0,
+      stableSeconds: 0,
+    });
+    const held = await touch("dl-seerr-watch/Severance.S02.German.DL.1080p.WEB-GRP/Severance.S02E01E03.mkv");
+    const ready = await touch("dl-seerr-watch/Severance.S02.German.DL.1080p.WEB-GRP/Severance.S02E02.mkv");
+    watch = new WatchService({ db, bus: new EventBus(), jobs, log }, 10);
+    expect(await watch.catchUp(folder)).toEqual(expect.arrayContaining([held, ready]));
+    await watch.flush(folder.id);
+    await jobs.idle();
+
+    const [job] = listJobs(db);
+    expect(job).toMatchObject({ kind: "watch", status: "done" });
+    expect(job!.config).toMatchObject({ provider: "seerr", autoThreshold: 0, action: "copy" });
+    expect(job!.config.sourceSnapshot).toMatchObject({ series: "seerr" });
+    const items = allItems(db, job!.id);
+    const heldItem = items.find((item) => item.sourcePath === held)!;
+    const readyItem = items.find((item) => item.sourcePath === ready)!;
+    expect(heldItem.state).toBe("needs_review");
+    expect(heldItem.matchJson).toMatchObject({ review: true });
+    expect(readyItem.state).toBe("done");
+    expect(readyItem.targetPath).toContain("S02E02 - Zwei.mkv");
+    expect(listInbox(db).map((entry) => entry.item.sourcePath)).toEqual([held]);
+    expect(catalogue.episodeLookup.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE", season: 2 });
+    expect(await exists(held)).toBe(true);
   });
 
   it("ein Regelsatz des Watch-Folders poliert die gefundenen Namen (Modus „beides“)", async () => {
@@ -246,6 +331,54 @@ describe("Hook für Download-Clients", () => {
         ],
       },
     ]);
+  });
+
+  it("Der Download-Hook übernimmt Seerr und den Schwellenwert und erkennt Folgen nach Datum und Staffelversatz", async () => {
+    const catalogue = syntheticShows([
+      {
+        id: "43",
+        title: "DatedShow",
+        year: 2026,
+        episodes: [{ season: 2, episode: 4, title: "Dated episode", airDate: "2026-09-28" }],
+      },
+      {
+        id: "44",
+        title: "OffsetShow",
+        year: 2022,
+        episodes: [{ season: 3, episode: 1, title: "Offset episode" }],
+      },
+    ]);
+    jobs = new JobService({ db, bus: new EventBus(), provider: () => catalogue.provider, log, notify: async () => {} });
+    setSettings(db, { language: "de-DE", seriesProvider: "tmdb", movieProvider: "tmdb" });
+    saveOverride(db, { pattern: "OffsetShow", provider: "seerr", externalId: "44", seasonOffset: 1 });
+    const dl = path.join(tmp, "dl-hook-seerr");
+    createWatchFolder(db, {
+      name: "Seerr Hook",
+      path: dl,
+      targets: { movie: path.join(tmp, "media"), series: path.join(tmp, "media") },
+      options: { provider: "seerr", action: "copy" },
+      autoThreshold: 0,
+    });
+    const dated = await touch("dl-hook-seerr/DatedShow.2026.09.28.mkv");
+    const offset = await touch("dl-hook-seerr/OffsetShow.S02E01.mkv");
+    const datedJob = await createHookJob(rt(), { path: dated, watchFolder: "seerr hook" });
+    const offsetJob = await createHookJob(rt(), { path: offset, watchFolder: "seerr hook" });
+    await jobs.idle();
+
+    for (const job of [datedJob, offsetJob]) {
+      expect(getJob(db, job.id)).toMatchObject({ kind: "hook", status: "done" });
+      expect(getJob(db, job.id)!.config).toMatchObject({ provider: "seerr", autoThreshold: 0, action: "copy" });
+      expect(getJob(db, job.id)!.config.sourceSnapshot).toMatchObject({ series: "seerr" });
+    }
+    const datedItem = allItems(db, datedJob.id)[0]!;
+    const offsetItem = allItems(db, offsetJob.id)[0]!;
+    expect(datedItem).toMatchObject({ state: "done" });
+    expect(datedItem.targetPath).toContain("S02E04 - Dated episode.mkv");
+    expect(offsetItem).toMatchObject({ state: "done" });
+    expect(offsetItem.targetPath).toContain("S03E01 - Offset episode.mkv");
+    expect(listInbox(db)).toEqual([]);
+    expect(catalogue.searchSeries.mock.calls.some((call) => String(call[0]) === "OffsetShow")).toBe(false);
+    expect(catalogue.details.mock.calls.some((call) => String(call[1]) === "44")).toBe(true);
   });
 
   it("übernimmt Format, Ziel und Schwelle eines Watch-Folders, review hält alles an", async () => {

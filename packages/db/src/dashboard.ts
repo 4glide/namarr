@@ -73,7 +73,8 @@ export function dashboardStats(db: AnyDb, now = new Date()): DashboardStats {
 export function inboxShares(db: AnyDb, minConfidence: number) {
   const row = db
     .select({
-      sure: sql<number>`coalesce(sum(case when ${jobItems.targetPath} is not null and ${jobItems.confidence} >= ${minConfidence} then 1 else 0 end), 0)`,
+      sure: sql<number>`coalesce(sum(case when ${jobItems.targetPath} is not null and ${jobItems.confidence} >= ${minConfidence}
+        and coalesce(json_extract(${jobItems.matchJson}, '$.review'), 0) = 0 then 1 else 0 end), 0)`,
       matched: count(jobItems.targetPath),
       n: count(),
     })

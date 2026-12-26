@@ -12,10 +12,11 @@ import {
   migrateProfiles,
   openDatabase,
   pruneJobs,
+  type Settings,
   SqliteProviderCache,
   setSettings,
 } from "@namarr/db";
-import type { ProviderCache } from "@namarr/providers";
+import type { ProviderCache, SeerrClient } from "@namarr/providers";
 import { createSetupCode } from "@speicherstadt/auth-security/setup-code";
 import pino from "pino";
 import { setupGuard } from "./auth.server.ts";
@@ -24,6 +25,8 @@ import { EventBus } from "./events.server.ts";
 import { JobService } from "./jobs.server.ts";
 import { afterUndo } from "./notify.server.ts";
 import { type ProviderChoice, providerFactory, type SubtitleSource, subtitleSource } from "./providers.server.ts";
+import type { SeerrPublicStatus, seerrDestinationGuard } from "./seerr.server.ts";
+import { loadSeerr } from "./seerr-runtime.server.ts";
 import { SubtitleService } from "./subtitles.server.ts";
 import { WatchService } from "./watch.server.ts";
 
@@ -40,8 +43,17 @@ export type Runtime = {
   subtitles: SubtitleService;
   subtitleSource: SubtitleSource;
   unpacker: Unpacker;
-  /** The metadata provider for the current settings; `series` picks another series source. */
-  provider: (choice?: ProviderChoice) => MetadataProvider | undefined;
+  /** The metadata provider for the current settings; `series` picks another series source.
+   * A caller that already validated settings can pass the same object to avoid a second read. */
+  provider: (choice?: ProviderChoice, settings?: Settings) => MetadataProvider | undefined;
+  reloadSeerr: () => void;
+  /** Safe, server-owned Seerr configuration state for the settings projection. */
+  seerrStatus?: SeerrPublicStatus;
+  seerrDestinationSafe: ReturnType<typeof seerrDestinationGuard>;
+  seerrUrlOverride: boolean;
+  seerrTokenOverride: boolean;
+  /** The configured client is retained for authenticated probes and poster relay. */
+  seerrClient?: SeerrClient;
   log: pino.Logger;
   startedAt: Date;
 };
@@ -160,8 +172,7 @@ export function runtime(): Runtime {
 
   const bus = new EventBus();
   const cache = new SqliteProviderCache(db);
-  // One client per source and key, so rate limits hold across jobs and manual searches.
-  const provider = providerFactory(cache, env.demo);
+  const provider = providerFactory(cache, env.demo, () => rt.seerrClient);
   const unpacker = new Unpacker(env.sevenZip ? [env.sevenZip] : undefined);
   const probe = prober(env.ffprobe);
   const source = subtitleSource(env.demo);
@@ -189,7 +200,13 @@ export function runtime(): Runtime {
     subtitles,
     subtitleSource: source,
     unpacker,
-    provider: (choice) => provider(getSettings(db), choice),
+    provider: (choice, settings) => provider(settings ?? getSettings(db), choice),
+    ...loadSeerr(db, env.configDir, cache),
+    reloadSeerr: () => {
+      Object.assign(rt, loadSeerr(db, env.configDir, cache));
+    },
+    seerrUrlOverride: Object.hasOwn(process.env, "NAMARR_SEERR_URL"),
+    seerrTokenOverride: Object.hasOwn(process.env, "NAMARR_SEERR_API_KEY_FILE") || Object.hasOwn(process.env, "NAMARR_SEERR_API_KEY"),
     log,
     startedAt: new Date(),
   };

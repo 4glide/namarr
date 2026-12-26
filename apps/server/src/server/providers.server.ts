@@ -1,6 +1,6 @@
 import type { MetadataProvider } from "@namarr/core";
 import { msg } from "@namarr/core/i18n";
-import type { MediaType, SeriesProvider, Settings, SubtitleSettings } from "@namarr/db";
+import type { MediaType, MovieProvider, SeriesProvider, Settings, SubtitleSettings } from "@namarr/db";
 import {
   AnidbProvider,
   DemoMusicProvider,
@@ -17,11 +17,13 @@ import {
   TvmazeProvider,
 } from "@namarr/providers";
 import { APP_VERSION } from "~/lib/version";
+import { type SeerrFactoryInput, seerrProviders } from "./seerr-runtime.server.ts";
 
 export const MISSING = {
   tmdb: msg("settings_missing_tmdb"),
   tvdb: msg("settings_missing_tvdb"),
   anidb: msg("settings_missing_anidb"),
+  seerr: msg("settings_missing_seerr"),
 };
 
 /** Stands in for a source without credentials; says what is missing as soon as it is used. */
@@ -58,13 +60,27 @@ export function subtitleSource(demo: boolean): SubtitleSource {
 /** `movies`: the source for films instead of the one from the settings. */
 export type ProviderChoice = { series?: SeriesProvider; movies?: SeriesProvider; media?: MediaType };
 export type ProviderFactory = (settings: Settings, choice?: ProviderChoice) => MetadataProvider | undefined;
+export type EffectiveSources = { movie: MovieProvider; series: SeriesProvider };
+
+/** The one source resolver shared by construction and stale-job validation. */
+export function resolveEffectiveSources(settings: Settings, choice: ProviderChoice = {}): EffectiveSources {
+  return {
+    movie: settings.movieProvider ?? "tmdb",
+    series: choice.series ?? settings.seriesProvider ?? "tmdb",
+  };
+}
 
 /**
  * Builds the provider for a job: series from the job's (or profile's, or settings') source,
  * movies from the movie source. One client per source and credentials, so rate limits and
  * logins hold across jobs. Undefined when neither side is usable.
  */
-export function providerFactory(cache: ProviderCache, demo: boolean): ProviderFactory {
+export function providerFactory(
+  cache: ProviderCache,
+  demo: boolean,
+  seerr?: SeerrFactoryInput,
+  fetch?: typeof globalThis.fetch,
+): ProviderFactory {
   const clients = new Map<string, MetadataProvider>();
   const client = (key: string, make: () => MetadataProvider) => {
     let c = clients.get(key);
@@ -78,6 +94,7 @@ export function providerFactory(cache: ProviderCache, demo: boolean): ProviderFa
   // One MusicBrainz client for everything: its limiter is what keeps namarr at one request per second.
   const music = demo ? new DemoMusicProvider() : new MusicBrainzProvider({ cache, version: APP_VERSION });
   const musicProvider = new MusicOnlyProvider(music);
+  const seerrProvider = seerrProviders(cache, seerr, fetch);
 
   const build = (name: SeriesProvider, s: Settings): MetadataProvider => {
     switch (name) {
@@ -98,13 +115,16 @@ export function providerFactory(cache: ProviderCache, demo: boolean): ProviderFa
           `anidb|${s.anidbClient}|${s.anidbClientVersion ?? "1"}|${s.language}`,
           () => new AnidbProvider({ client: s.anidbClient!, clientVersion: s.anidbClientVersion ?? "1", language: s.language, cache }),
         );
+      case "seerr":
+        return seerrProvider(s.language) ?? new Unavailable("seerr", MISSING.seerr);
     }
   };
 
   return (s, choice) => {
     if (choice?.media === "music") return musicProvider;
-    const series = build(choice?.series ?? s.seriesProvider ?? "tmdb", s);
-    const movies = build(choice?.movies ?? s.movieProvider ?? "tmdb", s);
+    const sources = resolveEffectiveSources(s, choice);
+    const series = build(sources.series, s);
+    const movies = build(choice?.movies ?? sources.movie, s);
     if (series instanceof Unavailable && movies instanceof Unavailable) return undefined;
     return series === movies ? series : new RoutedProvider(movies, series);
   };

@@ -3,15 +3,19 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { executeOperation, undoOperation } from "../src/fileops/index.ts";
+import { ensureDir, executeOperation, undoOperation } from "../src/fileops/index.ts";
 
 /** Two file systems (rename refused with EXDEV), the second one refusing to set times. */
-const refuse = vi.hoisted(() => ({ utimes: "EPERM" as string | undefined }));
+const refuse = vi.hoisted(() => ({ utimes: "EPERM" as string | undefined, concurrentDir: "" }));
 vi.mock("node:fs/promises", async (original) => {
   const real = await original<typeof import("node:fs/promises")>();
   const error = (code: string) => Object.assign(new Error(`${code}: refused`), { code });
   return {
     ...real,
+    mkdir: async (folder: string) => {
+      if (folder === refuse.concurrentDir) await real.mkdir(folder);
+      return real.mkdir(folder);
+    },
     rename: async (from: string, to: string) => {
       if (path.basename(path.dirname(from)) !== path.basename(path.dirname(to))) throw error("EXDEV");
       return real.rename(from, to);
@@ -35,6 +39,12 @@ afterEach(() => fs.rm(dir, { recursive: true, force: true }));
 const from = () => path.join(dir, "downloads/a.mkv");
 const to = () => path.join(dir, "library/A (2024).mkv");
 const listing = async (sub: string) => (await fs.readdir(path.join(dir, sub))).sort();
+
+it("ein gleichzeitig angelegtes Verzeichnis gehört nicht zur Dateiaktion", async () => {
+  refuse.concurrentDir = path.dirname(to());
+  expect(await ensureDir(refuse.concurrentDir)).toEqual([]);
+  expect(await listing("library")).toEqual([]);
+});
 
 /** ZFS with NFSv4 ACLs, NFS with squashed users, some SMB mounts: the content is written, its times cannot be set. */
 describe("Ziel verweigert das Setzen der Zeitstempel (NAS)", () => {

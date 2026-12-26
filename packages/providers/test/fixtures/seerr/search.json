@@ -1,0 +1,84 @@
+{
+  "page": 1,
+  "totalPages": 1,
+  "totalResults": 6,
+  "results": [
+    {
+      "id": 438631,
+      "mediaType": "movie",
+      "adult": false,
+      "originalLanguage": "en",
+      "originalTitle": "Dune",
+      "releaseDate": "2021-09-15",
+      "title": "Dune",
+      "video": false,
+      "voteAverage": 8.2,
+      "voteCount": 1234,
+      "posterPath": "/poster.jpg",
+      "ids": {
+        "tmdb": "should-not-be-retained",
+        "imdb": "tt0000001"
+      },
+      "mediaInfo": {
+        "request": {
+          "privateMarker": "W2-PRIVATE-REQUEST-51bd82"
+        },
+        "user": {
+          "name": "W2-PRIVATE-USER-51bd82"
+        }
+      },
+      "privateMarker": "W2-PRIVATE-FIELD-51bd82"
+    },
+    {
+      "id": 438632,
+      "mediaType": "movie",
+      "adult": false,
+      "originalLanguage": "en",
+      "originalTitle": "Dune",
+      "releaseDate": "1984-05-11",
+      "title": "Dune",
+      "video": false,
+      "voteAverage": 6.2,
+      "voteCount": 100
+    },
+    {
+      "id": 42,
+      "mediaType": "tv",
+      "firstAirDate": "2021-10-01",
+      "name": "Synthetic Series",
+      "originalName": "Synthetic Series Original",
+      "originalLanguage": "en",
+      "voteAverage": 7.5,
+      "voteCount": 100,
+      "request": {
+        "privateMarker": "W2-PRIVATE-TOP-51bd82"
+      }
+    },
+    {
+      "id": 99,
+      "mediaType": "person",
+      "name": "Synthetic Person",
+      "adult": false,
+      "knownFor": []
+    },
+    {
+      "id": 100,
+      "mediaType": "collection",
+      "adult": false,
+      "title": "Synthetic Collection",
+      "originalTitle": "Synthetic Collection"
+    },
+    {
+      "id": 101,
+      "mediaType": "movie",
+      "adult": true,
+      "originalLanguage": "en",
+      "originalTitle": "Synthetic Adult",
+      "releaseDate": "2020-01-01",
+      "title": "Synthetic Adult",
+      "video": false,
+      "voteAverage": 1,
+      "voteCount": 1
+    }
+  ]
+}

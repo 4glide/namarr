@@ -6,6 +6,7 @@ export * from "./music-only.ts";
 export * from "./musicbrainz.ts";
 export * from "./opensubtitles.ts";
 export * from "./router.ts";
+export * from "./seerr/index.ts";
 export * from "./tmdb.ts";
 export * from "./tvdb.ts";
 export * from "./tvmaze.ts";

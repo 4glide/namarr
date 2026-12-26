@@ -9,9 +9,9 @@
 
 **The self-hosted renamer for movies, series and anime: a FileBot alternative for your home server.**
 
-FileBot-style matching against TMDB, TheTVDB, TVmaze and AniDB, and ReNamer-style rules for everything else, in one
-web UI in one Docker container, or as an AppImage on your Linux desktop. Every change starts as a preview, and every
-change can be undone.
+FileBot-style matching against TMDB, TheTVDB, TVmaze, AniDB or a server-configured Seerr, and ReNamer-style rules for
+everything else, in one web UI in one Docker container, or as an AppImage on your Linux desktop. Every change starts as a
+preview, and every change can be undone.
 
 [![CI](https://github.com/firsttris/namarr/actions/workflows/ci.yml/badge.svg)](https://github.com/firsttris/namarr/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/firsttris/namarr?logo=github&label=release)](https://github.com/firsttris/namarr/releases/latest)
@@ -32,7 +32,7 @@ change can be undone.
 
 📥 **Sibling project: [Haul](https://github.com/firsttris/haul)**, the self-hosted download manager that fetches what namarr names, in the same look
 
-<sub>Deutsch: namarr benennt Filme, Serien, Anime und Musik auf deinem eigenen Server um, mit Abgleich gegen TMDB, TheTVDB, TVmaze, AniDB und MusicBrainz und Regeln wie in ReNamer; jede Änderung beginnt als Vorschau und lässt sich rückgängig machen. Die Oberfläche gibt es auf Deutsch und Englisch, die [Dokumentation](https://firsttris.github.io/namarr/) auf Englisch.</sub>
+<sub>Deutsch: namarr benennt Filme, Serien, Anime und Musik auf deinem eigenen Server um, mit Abgleich gegen TMDB, TheTVDB, TVmaze, AniDB, Seerr und MusicBrainz und Regeln wie in ReNamer; jede Änderung beginnt als Vorschau und lässt sich rückgängig machen. Die Oberfläche gibt es auf Deutsch und Englisch, die [Dokumentation](https://firsttris.github.io/namarr/) auf Englisch.</sub>
 
 </div>
 
@@ -66,7 +66,7 @@ Short per area; the details are on the linked page of the [documentation](https:
 
 | Area | What namarr does |
 |---|---|
-| 🎬 [Movies, series, anime](https://firsttris.github.io/namarr/metadata.html) | Matching against TMDB, TheTVDB, TVmaze and AniDB, IDs in folder names (`{tmdb-1399}`, `[tvdbid-72073]`), aired, DVD and absolute order, ffprobe for names without resolution or codec |
+| 🎬 [Movies, series, anime](https://firsttris.github.io/namarr/metadata.html) | Matching against TMDB, TheTVDB, TVmaze, AniDB and Seerr, IDs in folder names (`{tmdb-1399}`, `[tvdbid-72073]`), aired, DVD and absolute order, ffprobe for names without resolution or codec |
 | 🎵 [Music](https://firsttris.github.io/namarr/workbench.html#music) | Albums like a season pack: matching against MusicBrainz by tags, folder and file names, track count and track lengths, `[mbid-…]` in folder names, multi-disc albums, compilations, built-in formats for Jellyfin, Emby, Plex, Kodi and Navidrome; files are only renamed or moved, never changed |
 | 🔍 [Preview & undo](https://firsttris.github.io/namarr/workbench.html#the-preview) | Test mode by default, diff view, keyboard control, match picker, choices remembered per release name, undo per file, job or point in time |
 | ⚖️ [Conflicts](https://firsttris.github.io/namarr/workbench.html#conflicts) | Skip, overwrite with backup, suffix, or *keep better* by resolution, source, HDR, codec and audio |
@@ -93,10 +93,15 @@ UI in English and German, including every server message, and in a light and a d
 | **TheTVDB** | ✅ | ✅ | ✅ | API key, plus PIN for a user-supported key |
 | **TVmaze** | | ✅ | | none, free |
 | **AniDB** | | | ✅ | registered client |
+| **[Seerr](docs/metadata.md#seerr)** | ✅ | ✅ | | your Seerr URL and API key; aired order |
 | **MusicBrainz** | | | | albums and tracks, none, free (1 request per second) |
 
 Series and movies can come from different sources, and every watch folder can pick its own series source, for
 example AniDB for an anime folder. Details: [Metadata sources](https://firsttris.github.io/namarr/metadata.html).
+
+Already running **Seerr 3.5.2**? [Connect it in Settings or Docker](docs/installation.md#seerr-optional),
+save your settings and test the connection. You can then use it for movies, series or both. namarr reads metadata
+without creating requests or changing your Seerr library.
 
 ## Screenshots
 
@@ -305,11 +310,13 @@ NAMARR_DEMO=1 bun run dev   # http://localhost:8420 with an offline demo catalog
 ```
 
 Checks, tests, the parser corpus and releases are described in [Development](https://firsttris.github.io/namarr/development.html).
+The Seerr integration tests are reproducible entirely offline with a disposable loopback stub; the ordinary demo suite
+can be run with all Seerr environment variables unset. See [Offline Seerr integration tests](docs/development.md#offline-seerr-integration-tests).
 
 | Package | Content |
 |---|---|
 | `packages/core` | Domain logic without a framework: parser, matcher, formatter, rules, scanner, file operations, jobs |
-| `packages/providers` | TMDB, TheTVDB, TVmaze, AniDB, MusicBrainz (cache, rate limit, episode orders), demo catalog |
+| `packages/providers` | TMDB, TheTVDB, TVmaze, AniDB, Seerr, MusicBrainz (cache, rate limit, episode orders), demo catalog |
 | `packages/db` | Drizzle schema, migrations, repositories (`bun:sqlite`) |
 | `apps/server` | TanStack Start: routes, server functions, MCP server, job queue and watch folders |
 | `docker` | Dockerfile, Compose example, Quadlet, templates for Synology, Unraid and TrueNAS |

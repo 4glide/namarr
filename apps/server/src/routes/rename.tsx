@@ -398,6 +398,10 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
       provider?: SeriesProvider;
     }) => {
       const j = job.data!.job;
+      const provider = extra.provider ?? pending.provider ?? j.config.provider ?? settings.data?.seriesProvider ?? "tmdb";
+      const order = extra.order ?? pending.order ?? j.config.order ?? "aired";
+      const language = extra.language ?? pending.language ?? j.config.language;
+      if (provider === "seerr" && order !== "aired") throw new Error(m.workbench_seerrOrderRequired());
       return createJob({
         data: {
           paths: extra.paths ?? j.sourcePaths,
@@ -408,9 +412,9 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
           rules: config?.rules,
           targetRoot: j.config.targetRoot,
           targets: j.config.targets ?? null,
-          order: extra.order ?? j.config.order,
-          provider: extra.provider ?? j.config.provider,
-          language: extra.language ?? j.config.language,
+          order,
+          provider,
+          language,
           unpack: j.config.unpack,
         },
       });
@@ -540,6 +544,9 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
       // A broken template: the editor says so
     }
   }
+  const effectiveProvider = pending.provider ?? j?.config.provider ?? settings.data?.seriesProvider ?? "tmdb";
+  const effectiveOrder = pending.order ?? j?.config.order ?? "aired";
+  const seerrOrderBlocked = effectiveProvider === "seerr" && effectiveOrder !== "aired";
 
   /** Matching anew starts a job of its own: what was changed by hand in this one is not in it. */
   const startOver = async (extra: Parameters<typeof rematch.mutate>[0]): Promise<boolean> => {
@@ -621,7 +628,7 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
   );
 
   const applyStaged = async () => {
-    if (await startOver(pending)) setPending({});
+    if (!seerrOrderBlocked && (await startOver(pending))) setPending({});
   };
 
   return (
@@ -653,7 +660,7 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
             </label>
             <Select
               id="prov"
-              value={pending.provider ?? j?.config.provider ?? settings.data?.seriesProvider ?? "tmdb"}
+              value={effectiveProvider}
               onChange={(e) => setPending({ ...pending, provider: e.target.value as SeriesProvider })}
             >
               {SERIES_SOURCES.map((p) => (
@@ -669,9 +676,9 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
             </label>
             <Select
               id="order"
-              aria-describedby="order-hint"
-              value={pending.order ?? j?.config.order ?? "aired"}
-              onChange={(e) => setPending({ ...pending, order: e.target.value as "aired" })}
+              aria-describedby={seerrOrderBlocked ? "order-hint seerr-order-hint" : "order-hint"}
+              value={effectiveOrder}
+              onChange={(e) => setPending({ ...pending, order: e.target.value as "aired" | "dvd" | "absolute" })}
             >
               <option value="aired">{m.workbench_orderAired()}</option>
               <option value="dvd">{m.workbench_orderDvd()}</option>
@@ -698,12 +705,22 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
           <div className="flex-grow" />
           {tools}
           {/* Changed sources take effect here, not on every turn of a select (WCAG 3.2.2) */}
-          <Button variant={staged ? "marked" : "ghost"} onClick={applyStaged} disabled={!j || rematch.isPending}>
+          <Button
+            variant={staged ? "marked" : "ghost"}
+            onClick={applyStaged}
+            disabled={!j || rematch.isPending || seerrOrderBlocked}
+            aria-describedby={seerrOrderBlocked ? "seerr-order-hint" : undefined}
+          >
             <SearchIcon size={15} /> {staged ? m.workbench_rematchStaged() : m.workbench_rematch()}
           </Button>
           <p id="order-hint" className={cx("m-0 basis-full text-xs text-dim", !staged && "xl:[@media(height<50rem)]:sr-only")}>
             {staged ? m.workbench_stagedHint() : m.workbench_orderHint()}
           </p>
+          {seerrOrderBlocked && (
+            <p id="seerr-order-hint" role="alert" className="m-0 basis-full text-xs text-accent">
+              {m.workbench_seerrOrderRequired()}
+            </p>
+          )}
         </div>
       )}
 
@@ -1114,7 +1131,7 @@ function JobWorkbench({ jobId, initialItem }: { jobId: number; initialItem?: num
         onPick={(c, remember) =>
           update.mutateAsync({
             itemId: picking!.id,
-            match: { id: c.id, kind: c.kind },
+            match: { id: c.id, kind: c.kind, provider: c.provider },
             remember,
             approve: true,
           })

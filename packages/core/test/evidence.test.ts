@@ -175,3 +175,46 @@ it.each([
   ["tt0075148 und tt0079817", undefined],
   ["kein Link, nur butt1234567", undefined],
 ])("die IMDb-Nummer in der NFO: %s", (text, id) => expect(imdbOfNfo(text)).toBe(id));
+
+it("meldet bei einer fehlgeschlagenen NFO-Abfrage die Medienart", async () => {
+  const parsed = parse("dark.203.mkv");
+  const own = (await matchAll([{ key: "x", parsed }], provider)).get("x")!;
+  const error = new Error("offline");
+  const onError = vi.fn();
+  await askEvidence(
+    parsed,
+    own,
+    { alone: true, nfo: nfo("tt5753856") },
+    { ...provider, findById: vi.fn().mockRejectedValue(error) },
+    { onError },
+  );
+  expect(onError).toHaveBeenCalledWith(error, parsed.title, "series");
+});
+
+it("behält die Prüfpflicht einer durch die Prüfsumme bestätigten Seerr-Folge ohne Titel", async () => {
+  const dark = { ...known.tt5753856!, provider: "seerr" };
+  const seerr: MetadataProvider = {
+    ...provider,
+    name: "seerr",
+    searchSeries: async () => [dark],
+    findById: async () => dark,
+    episodes: vi
+      .fn<MetadataProvider["episodes"]>()
+      .mockResolvedValueOnce([{ season: 2, episode: 3, title: "Gestern" }])
+      .mockResolvedValue([{ season: 2, episode: 3 }]),
+  };
+  const parsed = parse("dark.203.mkv");
+  const own = (await matchAll([{ key: "x", parsed }], seerr)).get("x")!;
+  expect(isOpen(parsed, own)).toBe(true);
+  expect(own.review).toBe(false);
+  const match = await askEvidence(
+    parsed,
+    own,
+    { alone: true, fingerprint: async () => ({ kind: "series", ids: { imdb: "tt5753856" }, season: 2, episode: 3 }) },
+    seerr,
+  );
+  expect(match.reasons).toContain(BY_FINGERPRINT);
+  expect(match.episodes[0]?.title).toBeUndefined();
+  expect(classify(match.confidence)).toBe("auto");
+  expect(match.review).toBe(true);
+});

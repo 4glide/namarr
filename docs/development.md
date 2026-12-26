@@ -48,7 +48,7 @@ Auto resolution and the contrast of both palettes as namarr pairs them (text 4.5
 ```
 packages/
   core/       domain logic without a framework: parser, matcher, formatter, rules, scanner, fileops, jobs
-  providers/  TMDB, TheTVDB, TVmaze, AniDB, MusicBrainz (cache, rate limit, episode orders), demo catalog
+  providers/  TMDB, TheTVDB, TVmaze, AniDB, Seerr, MusicBrainz (cache, rate limit, episode orders), demo catalog
   db/         Drizzle schema, migrations, repositories (bun:sqlite)
 apps/
   server/     TanStack Start: routes, server functions (thin adapters with Zod), server routes, worker
@@ -82,10 +82,38 @@ initial bundle.
 | Formatter / rules | template language incl. error positions, presets, snapshots; property tests (fast-check): sanitising is idempotent and never produces invalid paths, rules never change the extension |
 | FileOps | in temporary folders: all actions, conflicts, quality comparison for *keep better*, backup on overwrite, undo refused for changed files, cancel in the middle of a job |
 | Unpacking | small real archives (`packages/core/test/fixtures/archives`: RAR4, RAR5, volumes, encrypted, links, `../`, a bomb), skipped without 7-Zip and its RAR part; a stand-in script (`packages/core/test/unpack-helpers.ts`) for hanging, crashing and lying programs, always |
-| Providers | TMDB, TheTVDB, TVmaze and AniDB against responses in their documented format (no live API), cache TTL, 429 retry, login, error messages, IDs from folder names |
+| Providers | TMDB, TheTVDB, TVmaze, AniDB and Seerr against responses in their documented format (no live API), cache TTL, 429 retry, login, error messages, IDs from folder names |
 | Music | MusicBrainz against recorded responses (`packages/providers/test/fixtures/musicbrainz`, recorded with `scripts/musicbrainz-fixture.ts`, never live in tests): 1 request per second, User-Agent, 503 retry; album matching: multi-disc, compilations, editions told apart by track count and lengths, hidden tracks, files without tags; naming formats per media server; album jobs end to end |
 | DB / server | migrations, paging, inbox, dashboard numbers; job pipeline end to end, watch folders with real files, download client hook, auth, SSE, notifications |
 | E2E | Playwright: preview, match picker, approval, formats, undo, album preview, rename and undo, rule mode, history, hook, English and German UI |
+
+### Offline Seerr integration tests
+
+No live Seerr server or external metadata key is needed. `apps/server/e2e/seerr.spec.ts` starts a disposable namarr process with an
+isolated configuration and a loopback HTTP double; its synthetic responses cover the bilingual picker, review, execution,
+history and undo. The regular demo backend remains offline and needs no Seerr variables; `playwright.config.ts` also
+clears inherited Seerr URL/key/file variables for its demo web server. The isolated Seerr spec sets its own synthetic
+configuration separately.
+
+```bash
+bun install --frozen-lockfile
+unset NAMARR_SEERR_URL NAMARR_SEERR_API_KEY NAMARR_SEERR_API_KEY_FILE
+bun run build
+bun --bun vitest run packages/providers/test/seerr.test.ts apps/server/test/seerr.test.ts apps/server/test/jobs.test.ts
+bun run --cwd apps/server e2e e2e/seerr.spec.ts e2e/settings.spec.ts
+```
+
+For the complete build-and-Playwright CI sequence, use the same explicit cleanup:
+
+```bash
+env -u NAMARR_SEERR_URL -u NAMARR_SEERR_API_KEY -u NAMARR_SEERR_API_KEY_FILE bun run e2e
+```
+
+The [Seerr 3.5.2 routes](https://github.com/seerr-team/seerr/tree/v3.5.2/server/routes) and
+[authentication middleware](https://github.com/seerr-team/seerr/blob/v3.5.2/server/middleware/auth.ts) are the reference
+for the synthetic fixtures in `packages/providers/test/fixtures/seerr`. Before accepting another version, check the
+status, search, movie, TV, season and image responses, including missing translations and external IDs. Update the
+fixtures, probe version and cache contract together. The offline checks do not establish live deployment compatibility.
 
 ## Parser corpus
 

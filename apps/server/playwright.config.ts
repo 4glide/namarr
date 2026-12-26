@@ -38,6 +38,11 @@ export default defineConfig({
       NAMARR_LOG_LEVEL: "warn",
       // Not every machine has 7-Zip: a stand-in (setup.ts) that knows one episode
       NAMARR_7ZIP: path.join(dataDir, "bin/fake-7z"),
+      // Playwright merges these with process.env. Explicitly clear inherited Seerr setup so the
+      // ordinary demo backend can never contact an inherited metadata destination.
+      NAMARR_SEERR_URL: "",
+      NAMARR_SEERR_API_KEY: "",
+      NAMARR_SEERR_API_KEY_FILE: "",
       // An installation with the API token: the setup asks for it, the hook sends it
       NAMARR_TOKEN: E2E_TOKEN,
     },

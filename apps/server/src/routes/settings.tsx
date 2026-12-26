@@ -7,6 +7,7 @@ import { useConfirm, useLeaveGuard } from "~/components/ConfirmDialog";
 import { FolderList } from "~/components/FolderList";
 import { ChevronIcon, XIcon } from "~/components/icons";
 import { RememberedMatches } from "~/components/RememberedMatches";
+import { SeerrSettings } from "~/components/SeerrSettings";
 import { type Access, SourceAccess } from "~/components/SourceAccess";
 import { SubtitleSettings } from "~/components/SubtitleSettings";
 import { Tabs, tabId, tabPanelId } from "~/components/Tabs";
@@ -85,6 +86,9 @@ function SettingsPage() {
   });
   const editAccess = (patch: Partial<Access>) => setAccess((a) => ({ ...a, ...patch }));
   const [otherOpen, setOtherOpen] = useState(false);
+  const savedSeerrUrl = initial.seerrUrl ?? (initial.seerrUrlOverride ? initial.seerr.destination : undefined) ?? "";
+  const [seerrUrl, setSeerrUrl] = useState(savedSeerrUrl);
+  const [seerrToken, setSeerrToken] = useState("");
   const [language, setLanguage] = useState(initial.language);
   const [folders, setFolders] = useState<LibraryFolder[]>(initial.folders);
   const [notifications, setNotifications] = useState<Settings["notifications"]>(initial.notifications);
@@ -98,6 +102,8 @@ function SettingsPage() {
   // What the form holds against what was saved last: leaving with changes asks first.
   const snapshot = JSON.stringify({
     access,
+    seerrUrl,
+    seerrToken,
     seriesProvider,
     movieProvider,
     language,
@@ -141,16 +147,19 @@ function SettingsPage() {
     tvdb: initial.hasTvdbKey || Boolean(access.tvdbApiKey),
     tvmaze: true,
     anidb: Boolean(access.anidbClient),
+    seerr: initial.seerr.available || Boolean(seerrUrl.trim() && seerrToken !== "-" && (seerrToken || initial.hasSeerrToken)),
   };
   const chosen = [...new Set<SeriesProvider>([seriesProvider, movieProvider])];
-  const others = SERIES_SOURCES.filter((p) => !chosen.includes(p) && p !== "tvmaze");
+  const others = SERIES_SOURCES.filter((p) => !chosen.includes(p) && p !== "tvmaze" && p !== "seerr");
   const missing = chosen.filter((p) => !configured[p]);
-
+  const accessSources = chosen.filter((p) => p !== "seerr");
   const save = useMutation({
     mutationFn: () =>
       saveSettings({
         data: {
           ...access,
+          seerrUrl: seerrUrl === savedSeerrUrl ? undefined : seerrUrl.trim(),
+          seerrToken: seerrToken || undefined,
           tmdbApiKey: access.tmdbApiKey || undefined,
           tvdbApiKey: access.tvdbApiKey || undefined,
           tvdbPin: access.tvdbPin || undefined,
@@ -166,7 +175,8 @@ function SettingsPage() {
       }),
     onSuccess: () => {
       setAccess({ ...access, ...NO_SECRETS });
-      setSavedSnapshot(JSON.stringify({ ...JSON.parse(snapshot), access: { ...access, ...NO_SECRETS } }));
+      setSeerrToken("");
+      setSavedSnapshot(JSON.stringify({ ...JSON.parse(snapshot), access: { ...access, ...NO_SECRETS }, seerrToken: "" }));
       qc.invalidateQueries();
       router.invalidate();
     },
@@ -227,12 +237,20 @@ function SettingsPage() {
               </Select>
             </Field>
           </div>
+          <SeerrSettings
+            initial={initial}
+            seerrUrl={seerrUrl}
+            seerrToken={seerrToken}
+            savedUrl={JSON.parse(savedSnapshot).seerrUrl}
+            setSeerrUrl={setSeerrUrl}
+            setSeerrToken={setSeerrToken}
+          />
           {missing.length > 0 && (
             <p role="status" className="m-0 text-[13px] text-accent">
               {missing.map((p) => m.settings_missingAccess({ name: pickMsg(msgGroup.providers, p) })).join(" ")}
             </p>
           )}
-          {chosen.map((p) => (
+          {accessSources.map((p) => (
             <SourceAccess key={p} source={p} access={access} stored={initial} onChange={editAccess} />
           ))}
           {/* A watch folder can ask another source than the default, so its access stays within reach */}

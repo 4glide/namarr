@@ -198,8 +198,9 @@ export async function checkLibrary(target: Settings["libraryRefresh"][number], f
       headers: plex ? { accept: "application/json" } : { ...mediaServerAuth(target), accept: "application/json" },
       signal: AbortSignal.timeout(10_000),
     });
-  } catch (e) {
-    return { ok: false, reason: msg("settings_refreshCheck_unreachable", { host: url.host, detail: errorCode(e) }) };
+  } catch {
+    // Return a stable localized category without the exception, message, host or URL.
+    return { ok: false, reason: msg("settings_refreshCheck_unreachable") };
   }
   if (res.status === 401 || res.status === 403) return { ok: false, reason: msg("settings_refreshCheck_token", { status: res.status }) };
   if (!res.ok) return { ok: false, reason: msg("settings_refreshCheck_http", { status: res.status }) };
@@ -217,13 +218,6 @@ export async function checkLibrary(target: Settings["libraryRefresh"][number], f
   return { ok: true, ...info };
 }
 
-/** Only this of an error: Bun's own carries the whole address, and with it the token. */
-function errorCode(e: unknown): string {
-  // Bun sets `code` on the error (ConnectionRefused), Node on its cause (ECONNREFUSED).
-  const err = e as Error & { code?: string; cause?: { code?: string } };
-  return err.code ?? err.cause?.code ?? (err.name === "TimeoutError" ? "timeout" : err.name);
-}
-
 /** Sends a test message with the target as entered. `reason` is a message for the UI. */
 export async function checkNotification(
   target: Settings["notifications"][number],
@@ -231,20 +225,18 @@ export async function checkNotification(
   fetchImpl: FetchLike = fetch,
 ): Promise<{ ok: true } | { ok: false; reason: string }> {
   let request: ReturnType<typeof notificationRequest>;
-  let host: string;
   try {
     request = notificationRequest(target, m.notify_test({}, { locale: lang }));
     const url = new URL(request.url);
     if (!url.protocol.startsWith("http")) throw new Error("protocol");
-    host = url.host;
   } catch {
     return { ok: false, reason: msg("settings_notifyTest_badUrl") };
   }
   try {
     const res = await fetchImpl(request.url, { ...request.init, signal: AbortSignal.timeout(10_000) });
     return res.ok ? { ok: true } : { ok: false, reason: msg("settings_refreshCheck_http", { status: res.status }) };
-  } catch (e) {
-    return { ok: false, reason: msg("settings_refreshCheck_unreachable", { host, detail: errorCode(e) }) };
+  } catch {
+    return { ok: false, reason: msg("settings_notifyTest_unreachable") };
   }
 }
 
@@ -255,14 +247,12 @@ type Log = (msg: string, detail?: string) => void;
 async function send(requests: (() => { url: string; init: RequestInit })[], log: Log, fetchImpl: FetchLike): Promise<void> {
   await Promise.all(
     requests.map(async (build) => {
-      let host = "address cannot be read";
       try {
         const { url, init } = build();
-        host = new URL(url).host || host;
         const res = await fetchImpl(url, { ...init, signal: AbortSignal.timeout(10_000) });
-        if (!res.ok) log(`Notification failed: ${host} HTTP ${res.status}`);
-      } catch (e) {
-        log(`Notification failed: ${host}`, errorCode(e));
+        if (!res.ok) log(`Notification failed: HTTP ${res.status}`);
+      } catch {
+        log("Notification failed: network");
       }
     }),
   );
@@ -282,7 +272,20 @@ export async function afterExecution(settings: Settings, summary: JobSummary, lo
       ...(summary.done > 0 ? refreshes(settings) : []),
       ...settings.notifications
         .filter((n) => wantsEvent(n, "job"))
-        .map((n) => () => notificationRequest(n, text, { event: "job", data: summary })),
+        .map(
+          (n) => () =>
+            notificationRequest(n, text, {
+              event: "job",
+              // Webhook data is a projection of the documented summary, never an arbitrary raw object.
+              data: {
+                jobId: summary.jobId,
+                done: summary.done,
+                failed: summary.failed,
+                skipped: summary.skipped,
+                source: summary.source,
+              },
+            }),
+        ),
     ],
     log,
     fetchImpl,
@@ -294,8 +297,20 @@ export async function afterInbox(settings: Settings, summary: InboxSummary, log:
   if (!summary.items.length) return;
   const lang = langOf(settings.language);
   const link = inboxLink(settings.publicUrl);
-  // Reasons travel as message keys; a notification is read outside the UI.
-  const localized = { ...summary, items: summary.items.map((e) => ({ ...e, reason: localizeIn(e.reason, lang) })) };
+  // Reasons travel as message keys; a notification is read outside the UI. Project the documented
+  // fields so raw provider/response properties cannot leak into webhook data.
+  const localized = {
+    jobId: summary.jobId,
+    source: summary.source,
+    items: summary.items.map((e) => ({
+      itemId: e.itemId,
+      file: e.file,
+      ...(e.title !== undefined ? { title: e.title } : {}),
+      ...(e.year !== undefined ? { year: e.year } : {}),
+      ...(e.episode !== undefined ? { episode: e.episode } : {}),
+      reason: localizeIn(e.reason, lang),
+    })),
+  };
   const text = inboxText(localized, lang, link);
   await send(
     settings.notifications

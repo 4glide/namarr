@@ -1,7 +1,12 @@
 import { msg } from "@namarr/core/i18n";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryCache } from "../src/cache.ts";
 import { ProviderHttp, retryAfterMs } from "../src/http.ts";
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe("ProviderHttp", () => {
   it("merkt sich auch, dass etwas fehlt (404), nur kürzer", async () => {
@@ -18,6 +23,85 @@ describe("ProviderHttp", () => {
     expect(await http.cached("/series/2", 60, found)).toEqual({ name: "Dark" });
     expect(await http.cached("/series/2", 60, found)).toEqual({ name: "Dark" });
     expect(found).toHaveBeenCalledTimes(1);
+  });
+
+  it("wartet vor der fünften Anfrage auf einen freien Platz und hält die Startabstände ein", async () => {
+    const starts: number[] = [];
+    const releases: Array<() => void> = [];
+    let active = 0;
+    let maximum = 0;
+    const fetchImpl = (async () => {
+      starts.push(Date.now());
+      active++;
+      maximum = Math.max(maximum, active);
+      return new Promise<Response>((resolve) => {
+        releases.push(() => {
+          active--;
+          resolve(new Response("ok"));
+        });
+      });
+    }) as unknown as typeof fetch;
+    const http = new ProviderHttp("test", { minTime: 20, fetch: fetchImpl });
+    const requests = Array.from({ length: 5 }, () => http.request("/"));
+    await vi.waitFor(() => expect(starts).toHaveLength(4));
+    expect(releases).toHaveLength(4);
+    expect(starts).toHaveLength(4);
+    for (const release of releases.splice(0)) release();
+    await vi.waitFor(() => expect(starts).toHaveLength(5));
+    releases.shift()!();
+    const responses = await Promise.all(requests);
+    expect(responses).toHaveLength(5);
+    expect(starts).toHaveLength(5);
+    expect(maximum).toBe(4);
+    expect(starts.every((start, index) => index === 0 || start - starts[index - 1]! >= 15)).toBe(true);
+  });
+
+  it("liefert bei anhaltender Begrenzung nach drei Wartezeiten von höchstens zehn Sekunden die vierte Antwort", async () => {
+    vi.useFakeTimers();
+    const starts: number[] = [];
+    const fetchImpl = vi.fn(async () => {
+      starts.push(Date.now());
+      return new Response(null, { status: 429, headers: { "retry-after": "30" } });
+    });
+    const http = new ProviderHttp("test", { minTime: 0, fetch: fetchImpl as unknown as typeof fetch });
+    const pending = http.request("/");
+    await vi.runAllTimersAsync();
+    const response = await pending;
+    expect(response.status).toBe(429);
+    expect(fetchImpl).toHaveBeenCalledTimes(4);
+    expect(starts).toHaveLength(4);
+    expect(starts.slice(1).every((start, index) => start - starts[index]! === 10_000)).toBe(true);
+  });
+
+  it("wiederholt eine mit 401 abgelehnte Anfrage nicht", async () => {
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 401 }));
+    const http = new ProviderHttp("test", { minTime: 0, fetch: fetchImpl as unknown as typeof fetch });
+    const response = await http.request("/");
+    expect(response.status).toBe(401);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("lässt einen fehlenden Treffer nach einer Stunde verfallen und behält gefundene Werte", async () => {
+    let now = 0;
+    const cache = new MemoryCache(() => now);
+    const http = new ProviderHttp("test", { cache, minTime: 0 });
+    const defined = vi.fn(async () => ({ name: "Dark" }));
+    const missing = vi.fn(async () => undefined);
+    await http.cached("defined", 7 * 24 * 3600, defined);
+    await http.cached("missing", 7 * 24 * 3600, missing);
+    now = 3600 * 1000 + 1;
+    expect(await http.cached("defined", 7 * 24 * 3600, defined)).toEqual({ name: "Dark" });
+    expect(await http.cached("missing", 7 * 24 * 3600, missing)).toBeUndefined();
+    expect(defined).toHaveBeenCalledTimes(1);
+    expect(missing).toHaveBeenCalledTimes(2);
+  });
+
+  it("speichert fehlgeschlagene Abfragen nicht und versucht es beim nächsten Mal erneut", async () => {
+    const http = new ProviderHttp("test", { minTime: 0 });
+    const load = vi.fn().mockRejectedValueOnce(new Error("synthetic failure")).mockResolvedValueOnce({ name: "Dark" });
+    await expect(http.cached("key", 60, load)).rejects.toThrow("synthetic failure");
+    await expect(http.cached("key", 60, load)).resolves.toEqual({ name: "Dark" });
+    expect(load).toHaveBeenCalledTimes(2);
   });
 });
 

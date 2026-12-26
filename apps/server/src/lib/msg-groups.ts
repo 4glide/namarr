@@ -80,6 +80,7 @@ export const msgGroup = {
     tvdb: m.providers_tvdb,
     tvmaze: m.providers_tvmaze,
     anidb: m.providers_anidb,
+    seerr: m.providers_seerr,
   },
   releaseLanguages: {
     de: m.releaseLanguages_de,
@@ -112,6 +113,7 @@ export const msgGroup = {
     tvdb: m.settings_providerHint_tvdb,
     tvmaze: m.settings_providerHint_tvmaze,
     anidb: m.settings_providerHint_anidb,
+    seerr: m.settings_providerHint_seerr,
   },
   subtitleStates: {
     open: m.subtitles_state_open,

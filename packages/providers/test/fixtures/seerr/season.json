@@ -1,0 +1,56 @@
+{
+  "id": 9001,
+  "seasonNumber": 2,
+  "episodes": [
+    {
+      "id": 9101,
+      "showId": 42,
+      "seasonNumber": 1,
+      "episodeNumber": 1,
+      "name": "Der erste Schritt",
+      "airDate": "2024-01-01"
+    },
+    {
+      "id": 9102,
+      "showId": 42,
+      "seasonNumber": 1,
+      "episodeNumber": 2,
+      "name": "Folge 2",
+      "airDate": null
+    },
+    {
+      "id": 9103,
+      "showId": 42,
+      "seasonNumber": 1,
+      "episodeNumber": 3,
+      "name": "Episode 3",
+      "airDate": "2024-01-03"
+    },
+    {
+      "id": 9104,
+      "showId": 42,
+      "seasonNumber": 1,
+      "episodeNumber": 4,
+      "name": "4",
+      "airDate": null
+    },
+    {
+      "id": 9105,
+      "showId": 42,
+      "seasonNumber": 1,
+      "episodeNumber": 5,
+      "name": "",
+      "airDate": "2024-01-05"
+    }
+  ],
+  "externalIds": {
+    "tvdbId": 424242
+  },
+  "privateMarker": "W3-PRIVATE-SEASON-51bd82",
+  "request": {
+    "privateMarker": "W3-PRIVATE-REQUEST-51bd82"
+  },
+  "user": {
+    "name": "W3-PRIVATE-USER-51bd82"
+  }
+}

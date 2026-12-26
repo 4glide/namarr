@@ -1,0 +1,28 @@
+{
+  "id": 438631,
+  "adult": false,
+  "originalLanguage": "en",
+  "originalTitle": "Dune",
+  "releaseDate": "2021-09-15",
+  "title": "Dune",
+  "video": false,
+  "voteAverage": 8.2,
+  "voteCount": 1234,
+  "imdbId": "tt0000001",
+  "externalIds": {
+    "tvdbId": 424242
+  },
+  "posterPath": "/poster.jpg",
+  "mediaInfo": {
+    "request": {
+      "privateMarker": "W2-PRIVATE-REQUEST-51bd82"
+    },
+    "user": {
+      "name": "W2-PRIVATE-USER-51bd82"
+    }
+  },
+  "request": {
+    "privateMarker": "W2-PRIVATE-TOP-51bd82"
+  },
+  "privateMarker": "W2-PRIVATE-FIELD-51bd82"
+}

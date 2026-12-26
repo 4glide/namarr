@@ -79,6 +79,10 @@ export type ExecuteOptions = {
   abort?: AbortSignal;
   /** Called right before the first change on the disk, for `recoverStep`. */
   onStep?: (step: OperationStep) => void;
+  /** Recheck a decision after directory creation, while backups can still be restored. */
+  beforeWrite?: () => void;
+  /** Report directories for manual review on rollback when their ownership cannot be established. */
+  onRetainedDirs?: (dirs: string[]) => void;
   /** `from` lies in an archive: written from there instead of moved or copied. */
   unpack?: UnpackSource;
 };
@@ -111,7 +115,7 @@ async function lstatOrUndefined(p: string): Promise<Stats | undefined> {
 export const exists = async (p: string) => (await lstatOrUndefined(p)) !== undefined;
 
 /** `mkdir -p` that reports which folders it created, outermost first. */
-export async function ensureDir(dir: string): Promise<string[]> {
+export async function ensureDir(dir: string, created: string[] = []): Promise<string[]> {
   const missing: string[] = [];
   let cur = path.resolve(dir);
   while (!(await exists(cur))) {
@@ -123,11 +127,12 @@ export async function ensureDir(dir: string): Promise<string[]> {
   for (const d of missing) {
     try {
       await fs.mkdir(d);
+      created.push(d);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
     }
   }
-  return missing;
+  return created;
 }
 
 /** `name.ext` → `name (1).ext`, `name (2).ext`, … until free. */
@@ -498,14 +503,17 @@ export async function executeOperation(op: PlannedOperation, options: ExecuteOpt
     options.onStep?.({ action, from, to, size: source.size, part, ...(backup ? { backup, along } : {}) });
     if (backup) await fs.rename(to, backup);
     along = await setAside(along);
-    const createdDirs = await ensureDir(path.dirname(to));
+    const createdDirs: string[] = [];
     try {
+      await ensureDir(path.dirname(to), createdDirs);
+      options.beforeWrite?.();
       await perform(op.action, from, to, { onBytes: options.onBytes, abort: options.abort, unpack, part });
     } catch (e) {
       // Never over a file that appeared meanwhile: then the backup stays next to it.
       if (backup && !(await exists(to))) await fs.rename(backup, to).catch(() => {});
       await bringBack(along);
-      await removeEmptyDirs(createdDirs);
+      if (createdDirs.length && options.onRetainedDirs) options.onRetainedDirs(createdDirs);
+      else await removeEmptyDirs(createdDirs);
       throw e;
     }
     const after = await fs.lstat(to);

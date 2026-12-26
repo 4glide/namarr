@@ -46,6 +46,8 @@ import { libraryFormat } from "~/server/infer.server";
 import { checkLibrary, checkNotification } from "~/server/notify.server";
 import { forbiddenFolder, pathsOutsideRoots } from "~/server/paths.server";
 import { hideAccess, hideTokens, restoreAccess, restoreToken } from "~/server/secrets.server";
+import { testSeerrRequest } from "~/server/seerr-check.server";
+import { saveWithSeerr, seerrSettings } from "~/server/seerr-settings.server";
 import { testSource } from "~/server/source-test.server";
 import { isOn, testSubtitles } from "~/server/subtitles.server";
 import { existingFiles } from "~/server/watch.server";
@@ -350,12 +352,19 @@ export const hideFirstSteps = createServerFn({ method: "POST" })
 
 const mask = (key?: string) => (key ? `${key.slice(0, 4)}…${key.slice(-4)}` : undefined);
 
+// ---------- Seerr: the request boundary stays in the server-only module ----------
+
+export const testSeerrConnection = createServerFn({ method: "POST" })
+  .middleware([authed])
+  .handler(async ({ context: { rt } }) => testSeerrRequest(rt, getRequest().headers));
+
 export const getSettingsFn = createServerFn({ method: "GET" })
   .middleware([authed])
   .handler(async ({ context: { rt } }) => {
     const s = getSettings(rt.db);
     return {
       ...s,
+      ...seerrSettings(rt, s),
       tmdbApiKey: mask(s.tmdbApiKey),
       hasTmdbKey: Boolean(s.tmdbApiKey),
       tvdbApiKey: mask(s.tvdbApiKey),
@@ -368,38 +377,40 @@ export const getSettingsFn = createServerFn({ method: "GET" })
     };
   });
 
+export const saveSettingsInput = z.object({
+  tmdbApiKey: z.string().max(500).optional(),
+  tvdbApiKey: z.string().max(500).optional(),
+  tvdbPin: z.string().max(100).optional(),
+  seerrUrl: z.string().max(2000).optional(),
+  seerrToken: z.string().max(500).optional(),
+  anidbClient: z
+    .string()
+    .max(50)
+    .regex(/^[a-z0-9]*$/i, msg("settings_error_anidbClient"))
+    .optional(),
+  anidbClientVersion: z.string().max(10).optional(),
+  seriesProvider: z.enum(SERIES_PROVIDERS).optional(),
+  movieProvider: z.enum(MOVIE_PROVIDERS).optional(),
+  language: z.string().max(20).optional(),
+  folders: z
+    .array(
+      z.object({
+        path: z.string().min(1),
+        name: z.string().min(1).max(100),
+        kind: z.enum(FOLDER_KINDS),
+        default: z.boolean().optional(),
+      }),
+    )
+    .optional(),
+  notifications: z.array(notificationInput).optional(),
+  publicUrl: z.union([httpUrl, z.literal("")]).optional(),
+  libraryRefresh: z.array(z.object({ kind: z.enum(["jellyfin", "plex", "emby"]), url: httpUrl, token: z.string() })).optional(),
+  subtitles: subtitleInput.optional(),
+});
+
 export const saveSettings = createServerFn({ method: "POST" })
   .middleware([authed])
-  .validator(
-    z.object({
-      tmdbApiKey: z.string().max(500).optional(),
-      tvdbApiKey: z.string().max(500).optional(),
-      tvdbPin: z.string().max(100).optional(),
-      anidbClient: z
-        .string()
-        .max(50)
-        .regex(/^[a-z0-9]*$/i, msg("settings_error_anidbClient"))
-        .optional(),
-      anidbClientVersion: z.string().max(10).optional(),
-      seriesProvider: z.enum(SERIES_PROVIDERS).optional(),
-      movieProvider: z.enum(MOVIE_PROVIDERS).optional(),
-      language: z.string().max(20).optional(),
-      folders: z
-        .array(
-          z.object({
-            path: z.string().min(1),
-            name: z.string().min(1).max(100),
-            kind: z.enum(FOLDER_KINDS),
-            default: z.boolean().optional(),
-          }),
-        )
-        .optional(),
-      notifications: z.array(notificationInput).optional(),
-      publicUrl: z.union([httpUrl, z.literal("")]).optional(),
-      libraryRefresh: z.array(z.object({ kind: z.enum(["jellyfin", "plex", "emby"]), url: httpUrl, token: z.string() })).optional(),
-      subtitles: subtitleInput.optional(),
-    }),
-  )
+  .validator(saveSettingsInput)
   .handler(async ({ data, context: { rt } }) => {
     if (data.folders) {
       for (const f of data.folders) {
@@ -422,8 +433,9 @@ export const saveSettings = createServerFn({ method: "POST" })
     const subtitles = restoreAccess(data.subtitles ?? stored.subtitles, stored.subtitles);
     if (subtitles.enabled && !isOn(subtitles)) throw new Error(msg("subtitles_error_access"));
     if (subtitles.identify && !subtitles.apiKey) throw new Error(msg("subtitles_error_identifyKey"));
+    const { seerrToken, seerrUrl, ...settingsData } = data;
     const patch: Partial<Settings> = {
-      ...data,
+      ...settingsData,
       libraryRefresh: (data.libraryRefresh ?? stored.libraryRefresh).map((t) => restoreToken(t, stored.libraryRefresh)),
       notifications: (data.notifications ?? stored.notifications).map((t) => restoreToken(t, stored.notifications)),
       subtitles,
@@ -434,7 +446,7 @@ export const saveSettings = createServerFn({ method: "POST" })
       anidbClientVersion: data.anidbClientVersion === undefined ? stored.anidbClientVersion : data.anidbClientVersion || undefined,
       publicUrl: data.publicUrl === undefined ? stored.publicUrl : data.publicUrl || undefined,
     };
-    setSettings(rt.db, patch);
+    saveWithSeerr(rt, stored, patch, { seerrUrl, seerrToken });
     if (JSON.stringify(subtitles) !== JSON.stringify(stored.subtitles)) rt.subtitles.accessChanged();
     // A new key or source may answer what waits in the inbox for it
     void rt.jobs.retryUnavailable().catch((err) => rt.log.error({ err }, "Retry of the metadata source failed"));

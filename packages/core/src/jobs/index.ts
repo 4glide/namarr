@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { formatPath, missingDetails, presetTemplate, type SanitizeOptions, sanitizeSegment } from "../formatter/index.ts";
 import { msg } from "../i18n.ts";
-import { classify, type MatchResult, NO_MATCH } from "../matcher/index.ts";
+import { classify, type MatchResult, NO_MATCH, REVIEW_REQUIRED } from "../matcher/index.ts";
 import type { FileMeta } from "../metadata/index.ts";
 import { pacer } from "../pace.ts";
 import { applyRules, type Rule } from "../rules/index.ts";
@@ -106,11 +106,12 @@ function previewItem({ file, parsed, match, targetOverride, excluded, approved }
   let relative: string | undefined;
   if (targetOverride) {
     relative = targetOverride;
+    const held = match?.review && !approved;
     return {
       ...base,
       target: resolveTarget(relative, file, config),
-      state: "ready",
-      reasons: [msg("jobs_reason_setManually")],
+      state: held ? "needs_review" : "ready",
+      reasons: [msg("jobs_reason_setManually"), ...(held ? [REVIEW_REQUIRED] : [])],
     };
   }
   if (config.mode === "rules") {
@@ -143,12 +144,14 @@ function previewItem({ file, parsed, match, targetOverride, excluded, approved }
               : msg("jobs_reason_noSeriesLibrary"),
         ]
       : [];
-  const reasons = approved && decision !== "auto" ? [...match.reasons, APPROVED] : match.reasons;
+  const automatic = decision === "auto" && !match.review;
+  const why = match.review && !match.reasons.length ? [REVIEW_REQUIRED] : match.reasons;
+  const reasons = approved && !automatic ? [...why, APPROVED] : why;
   const targetRoot = config.targetRoot ?? library;
   return {
     ...base,
     target: resolveTarget(targetRoot ? relative : withoutOwnFolders(relative, file), file, { ...config, targetRoot }),
-    state: decision === "auto" || approved ? "ready" : "needs_review",
+    state: automatic || approved ? "ready" : "needs_review",
     confidence: match.confidence,
     reasons: [...reasons, ...noLibrary],
   };

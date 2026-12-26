@@ -58,6 +58,8 @@ export type ItemStateName = (typeof ITEM_STATES)[number];
 // ---------- settings ----------
 
 export type Settings = {
+  /** Saved Seerr destination; the token is kept in a dedicated server-owned file. */
+  seerrUrl?: string;
   tmdbApiKey?: string;
   tvdbApiKey?: string;
   /** Subscriber PIN for a user-supported TheTVDB key. */
@@ -833,6 +835,11 @@ export function inboxGroups(db: AnyDb, sureFrom: number): { total: number; sure:
       id: jobItems.id,
       confidence: jobItems.confidence,
       ready: sql<number>`${jobItems.targetPath} is not null`,
+      review: match<number>("review"),
+      seriesSource: sql<
+        string | null
+      >`coalesce(json_extract(${jobs.config}, '$.sourceSnapshot.series'), json_extract(${jobs.config}, '$.provider'))`,
+      movieSource: sql<string | null>`json_extract(${jobs.config}, '$.sourceSnapshot.movie')`,
       provider: match<string>("best.provider"),
       externalId: match<string | number>("best.id"),
       title: match<string>("best.title"),
@@ -850,6 +857,7 @@ export function inboxGroups(db: AnyDb, sureFrom: number): { total: number; sure:
     })
     .from(inbox)
     .innerJoin(jobItems, eq(inbox.jobItemId, jobItems.id))
+    .innerJoin(jobs, eq(jobItems.jobId, jobs.id))
     .orderBy(desc(inbox.createdAt), desc(inbox.jobItemId))
     .all();
   const groups = new Map<string, InboxGroup>();
@@ -864,7 +872,9 @@ export function inboxGroups(db: AnyDb, sureFrom: number): { total: number; sure:
     // file given on its own; an album folder is one release, whatever year each track carries.
     const album = r.loose ? [r.id] : r.folder ? [r.folder] : undefined;
     const name = matched ? [r.provider, r.externalId] : (album ?? (title ? [title.toLowerCase(), year] : [r.id]));
-    const key = JSON.stringify([matched, kind, ...name, season]);
+    // Even an unmatched group receives one catalogue ID from the picker.
+    const source = kind === "series" ? r.seriesSource : kind === "movie" ? r.movieSource : null;
+    const key = JSON.stringify([matched, kind, ...name, season, matched ? null : source]);
     let group = groups.get(key);
     if (!group) {
       group = {
@@ -887,7 +897,7 @@ export function inboxGroups(db: AnyDb, sureFrom: number): { total: number; sure:
     group.confidence = Math.min(group.confidence, r.confidence);
     if (r.ready) {
       group.ready.push(r.id);
-      if (r.confidence >= sureFrom) sure++;
+      if (!r.review && r.confidence >= sureFrom) sure++;
     }
   }
   // Within a group in the order the files were found: E01, E02, …

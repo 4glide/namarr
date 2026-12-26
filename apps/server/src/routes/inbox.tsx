@@ -134,7 +134,7 @@ function Inbox() {
         note={assigning && assigning.itemIds.length > 1 ? m.inbox_assignNote({ n: assigning.itemIds.length }) : undefined}
         onClose={() => setAssigning(null)}
         onPick={async (c, remember) => {
-          await assignInbox({ data: { itemIds: assigning!.itemIds, match: { id: c.id, kind: c.kind }, remember } });
+          await assignInbox({ data: { itemIds: assigning!.itemIds, match: { id: c.id, kind: c.kind, provider: c.provider }, remember } });
           refresh();
         }}
       />

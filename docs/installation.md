@@ -14,9 +14,14 @@ services:
     environment:
       PUID: 1000
       PGID: 1000
+      # Optional: connect to Seerr on a trusted shared network.
+      # NAMARR_SEERR_URL: http://seerr:8686
+      # NAMARR_SEERR_API_KEY_FILE: /run/secrets/seerr-api-key
     volumes:
       - ./config:/config
       - /mnt/data:/data # downloads and library
+      # Optional read-only key outside the configuration and media mounts.
+      # - ./seerr-api-key:/run/secrets/seerr-api-key:ro
     restart: unless-stopped
 ```
 
@@ -246,6 +251,69 @@ target becomes the default library for movies and series.
 | `NAMARR_FFPROBE` | `ffprobe` | The ffprobe to run; the AppImage sets its own. |
 | `NAMARR_7ZIP` | `7zz`, then `7z` | The [7-Zip](#7-zip) to run for packed downloads. |
 | `NAMARR_BROWSER` | – | AppImage only: the browser for the window, e.g. `/usr/bin/chromium`. |
+| `NAMARR_SEERR_URL` | – | Optional startup override for the saved Seerr base, without `/api/v1`; see [Seerr](#seerr-optional). |
+| `NAMARR_SEERR_API_KEY_FILE` | – | Preferred Seerr key file. If this setting is present, it is used even when unreadable; neither the direct variable nor the saved UI token is a fallback. |
+| `NAMARR_SEERR_API_KEY` | – | Server-only Seerr key alternative, used only when `NAMARR_SEERR_API_KEY_FILE` is absent; it overrides the saved UI token. |
+
+## Seerr (optional)
+
+Existing installations keep their metadata sources. To use [Seerr for movies or series](metadata.md#seerr):
+
+1. In *Settings → Metadata*, enter your Seerr base URL and API token, or set the container options below.
+   Treat the token like an administrator password: [Seerr can grant it administrator access](https://github.com/seerr-team/seerr/blob/v3.5.2/server/middleware/auth.ts).
+   Use a trusted connection to the namarr settings page.
+2. Save the settings. New requests use the updated connection immediately unless container overrides take precedence.
+3. Click **Test Seerr connection**. It checks public status, then makes an authenticated search for `namarr`.
+   The test accepts exactly **3.5.2**, the version covered by the offline fixtures. Other versions are unverified.
+   There is no automatic version check at startup or before ordinary lookups.
+4. Choose **Seerr** for movies, series or both and save. For series select *aired* order. Create a preview
+   with a copy of a file and check the title, episode and destination before enabling automation.
+
+The destination uses an HTTPS origin with an optional fixed base path, for example `https://seerr.example.net` or `https://seerr.example.net/seerr`. Do not include `/api/v1`, userinfo, a query, a fragment, or path traversal. API paths are appended beneath that fixed base exactly once. Redirects are refused and normal certificate verification remains enabled; public addresses require HTTPS.
+
+Cleartext HTTP is allowed only for an explicitly configured, trusted internal Docker service or private LAN address, for example `http://seerr:8686` or `http://192.168.1.20:8686`. Treat that network boundary as trusted: anyone who can interfere with it can interfere with metadata traffic. Use HTTPS outside that boundary.
+
+### Using a Docker secret file
+
+Add these entries to your existing service, keeping its other settings and mounts:
+
+```yaml
+services:
+  namarr:
+    environment:
+      NAMARR_SEERR_URL: https://seerr.example.net/seerr
+      NAMARR_SEERR_API_KEY_FILE: /run/secrets/seerr-api-key
+    volumes:
+      - ./seerr-api-key:/run/secrets/seerr-api-key:ro
+```
+
+Create `seerr-api-key` next to the Compose file before starting the container. Store just the key on one line.
+Set `chmod 400 seerr-api-key` and give ownership to the user selected by `PUID`. Keep it outside media folders,
+source control and shared backups. On a shared Docker network use the Seerr service name and its internal port.
+
+**Precedence:** `NAMARR_SEERR_URL` overrides the saved URL. The key comes from `NAMARR_SEERR_API_KEY_FILE`,
+then `NAMARR_SEERR_API_KEY`, then the token saved in Settings. The first configured source wins even if empty or
+unreadable. Remove an override entirely to use the next source. The UI never modifies the mounted file.
+
+### Changing or removing access
+
+- **Settings:** the URL is saved in SQLite. The token goes into `.seerr-token` in `NAMARR_CONFIG_DIR`
+  (mode `600`). Protect backups of this directory. Leave the token field empty to keep it, enter a new
+  key to rotate it, or enter `-` to remove it. Clear the URL to delete the saved address. Save to apply immediately.
+- **Container:** update the mounted file or environment and recreate the container so it sees the new values.
+  Run the connection test again. Never include a key in a URL, diagnostic report or screenshot.
+- **Disable:** first select another source, including in affected watch folders. Remove the saved URL, token
+  and save. Remove any container overrides and refresh affected previews. Revoke the key in Seerr if it was exposed.
+
+### Troubleshooting
+
+| Result | What to check |
+|---|---|
+| Setup invalid | Verify the URL, override precedence and key file permissions as the container user. Save changes before testing. |
+| Public status failed | Check name resolution, port, proxy base path and certificate from the namarr host. Use the final URL without a redirect. |
+| Version unsupported | Check the version reported by Seerr against the version above. The probe stops before sending the key. |
+| Protected search failed | Check the key and whether the reverse proxy passes `X-Api-Key`. For rate limits, wait before retrying. |
+| Test succeeds, preview stops | Check required IDs, episode order and the [review rules](metadata.md#seerr). A successful test only confirms access. |
 
 ## 7-Zip
 

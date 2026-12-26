@@ -1,0 +1,28 @@
+{
+  "id": 1399,
+  "name": "Die Sopranos",
+  "originalName": "The Sopranos",
+  "firstAirDate": "1999-01-10",
+  "numberOfEpisodes": 86,
+  "numberOfSeasons": 6,
+  "voteAverage": 8.6,
+  "voteCount": 100,
+  "originalLanguage": "en",
+  "externalIds": {
+    "imdbId": "tt0141842",
+    "tvdbId": 72073
+  },
+  "posterPath": "/tv-poster.jpg",
+  "mediaInfo": {
+    "request": {
+      "privateMarker": "W2-PRIVATE-REQUEST-51bd82"
+    },
+    "user": {
+      "name": "W2-PRIVATE-USER-51bd82"
+    }
+  },
+  "request": {
+    "privateMarker": "W2-PRIVATE-TOP-51bd82"
+  },
+  "privateMarker": "W2-PRIVATE-FIELD-51bd82"
+}

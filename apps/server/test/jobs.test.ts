@@ -1,12 +1,25 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { APPROVED, DOUBLE_EPISODE, type Parsed } from "@namarr/core";
 import {
+  APPROVED,
+  DOUBLE_EPISODE,
+  type EpisodeInfo,
+  freeName,
+  type MediaCandidate,
+  type MetadataProvider,
+  type Parsed,
+} from "@namarr/core";
+import * as repo from "@namarr/db";
+import {
+  addToInbox,
   allItems,
   createWatchFolder,
   type Db,
+  getItem,
   getJob,
+  inboxGroups,
+  inboxShares,
   type JobConfig,
   listInbox,
   listOperations,
@@ -14,13 +27,18 @@ import {
   openDatabase,
   type Settings,
   setSettings,
+  updateItem as updateDbItem,
 } from "@namarr/db";
-import { DemoProvider } from "@namarr/providers";
+import { DemoProvider, RoutedProvider } from "@namarr/providers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { localizeIn } from "~/lib/i18n";
+import { approveInbox, assignInbox, searchMetadata } from "~/server/commands.server";
 import { EventBus, type NamarrEvent } from "~/server/events.server";
+import * as preview from "~/server/job-preview.server";
 import { cleanupStop, JobService } from "~/server/jobs.server";
 import type { JobSummary } from "~/server/notify.server";
+import type { ProviderChoice } from "~/server/providers.server";
+import type { Runtime } from "~/server/runtime.server";
 
 let tmp: string;
 let db: Db;
@@ -74,6 +92,43 @@ const config = (extra: Partial<JobConfig> = {}): JobConfig => ({
   targetRoot: media(),
   ...extra,
 });
+
+/** A completely synthetic catalogue: ID 42 is deliberately shared by both providers in tests. */
+function syntheticSeries(source: "seerr" | "tmdb", episodeRows: EpisodeInfo[]) {
+  const candidate: MediaCandidate = { provider: source, id: "42", kind: "series", title: "Severance", year: 2022 };
+  const searchSeries = vi.fn(async (..._args: Parameters<MetadataProvider["searchSeries"]>) => [candidate]);
+  const episodes = vi.fn(async (..._args: Parameters<MetadataProvider["episodes"]>) => episodeRows);
+  const details = vi.fn(async (..._args: Parameters<MetadataProvider["details"]>) => ({
+    ...candidate,
+    ids: { tmdb: "42", ...(source === "seerr" ? { imdb: "tt42" } : {}) },
+  }));
+  const provider: MetadataProvider = {
+    name: source,
+    searchMovie: vi.fn(async () => []),
+    searchSeries,
+    episodes,
+    details,
+  };
+  return { provider, candidate, searchSeries, episodes, details };
+}
+
+const completeEpisodes: EpisodeInfo[] = [
+  { season: 2, episode: 1, title: "One" },
+  { season: 2, episode: 2, title: "Two" },
+];
+
+/** Create the two collisions that make suffix naming choose the third name. */
+async function conflictingTargets(targetPath: string) {
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  await fs.writeFile(targetPath, "old");
+  const parsed = path.parse(targetPath);
+  await fs.writeFile(path.join(parsed.dir, `${parsed.name} (1)${parsed.ext}`), "older");
+  return {
+    suffix: await freeName(targetPath),
+    directory: parsed.dir,
+    entries: (await fs.readdir(parsed.dir)).sort(),
+  };
+}
 
 async function analyzed(extra: Partial<JobConfig> = {}, kind: "manual" | "watch" = "manual") {
   const job = await jobs.create({ paths: [tv()], config: config(extra), kind });
@@ -151,6 +206,22 @@ describe("JobService: Analyse", () => {
     await jobs.idle();
     const item = allItems(db, job.id).find((i) => i.sourcePath.endsWith("Severance.S02E02.German.DL.1080p.WEB.h264-GRP.mkv"))!;
     expect(item.targetPath).toBe(path.join(tv(), "severance.s02e02.german.dl.1080p.web.h264-grp.mkv"));
+  });
+
+  it("Regel-Modus bleibt ohne Seerr-Zugriff auch bei Seerr-Einstellungen nutzbar", async () => {
+    const provider = vi.fn(() => new DemoProvider());
+    jobs = new JobService({ db, bus, provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "seerr" });
+    const dir = path.join(tmp, "rules-without-seerr");
+    await touch("rules-without-seerr/Severance.S02E01.mkv");
+    const job = await jobs.create({
+      paths: [dir],
+      config: config({ mode: "rules", targetRoot: undefined, rules: [{ type: "case", mode: "lower" }] }),
+    });
+    await jobs.idle();
+    expect(getJob(db, job.id)!.status).toBe("ready");
+    expect(provider).not.toHaveBeenCalled();
+    expect(getJob(db, job.id)!.config.sourceSnapshot).toBeUndefined();
   });
 });
 
@@ -699,5 +770,672 @@ describe("JobService: Abbruch", () => {
     await jobs.idle();
     expect(getJob(db, job.id)!.status).toBe("cancelled");
     expect(jobs.cancel(job.id)).toBe(false);
+  });
+});
+
+describe("Seerr-Quellen und Freigabe", () => {
+  // Change settings after the actual destination has been journaled, before the file is written.
+  async function changeSourceDuringPlacement(jobId: number, destination: string) {
+    const setStep = repo.setStep;
+    const spy = vi.spyOn(repo, "setStep").mockImplementation((tx, step) => {
+      setStep(tx, step);
+      if (step?.to === destination) setSettings(db, { seriesProvider: "tmdb" });
+    });
+    try {
+      await expect(jobs.executeNow(jobId)).rejects.toThrow(/jobs_error_rematchSource/);
+    } finally {
+      spy.mockRestore();
+    }
+  }
+
+  it("meldet nach einem Quellenwechsel das neu angelegte leere Zielverzeichnis", async () => {
+    const source = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => source.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr" });
+    const file = await touch("a/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [file], config: config() });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    await changeSourceDuringPlacement(job.id, item.targetPath!);
+    const dir = path.dirname(item.targetPath!);
+    expect(await fs.readdir(dir)).toEqual([]);
+    expect(await exists(file)).toBe(true);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+    expect(getItem(db, item.id)?.reasons.join(" ")).toContain(dir);
+  });
+
+  it("meldet beim Rückgängigmachen das Zielverzeichnis und schont einen zwischenzeitlichen Ersatz", async () => {
+    const source = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => source.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr" });
+    const file = await touch("a/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [file], config: config() });
+    await jobs.idle();
+    await jobs.executeNow(job.id);
+    const item = allItems(db, job.id)[0]!;
+    const target = item.targetPath!;
+    const dir = path.dirname(target);
+    await fs.rename(dir, `${dir}.original`);
+    await fs.mkdir(dir);
+    await fs.rename(path.join(`${dir}.original`, path.basename(target)), target);
+    updateDbItem(db, item.id, { error: "subtitle missing" });
+    expect(await jobs.undo({ jobId: job.id })).toMatchObject({ undone: 1, failed: [] });
+    expect(await exists(file)).toBe(true);
+    expect(await exists(target)).toBe(false);
+    expect(await exists(dir)).toBe(true);
+    expect(getItem(db, item.id)?.error).toBe("subtitle missing");
+    expect(getItem(db, item.id)?.reasons.join(" ")).toContain(dir);
+  });
+
+  it("verwendet nach einem fehlenden Pflichtfeld kein altes Ziel für einen neuen Treffer", async () => {
+    const source = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => source.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr" });
+    const paths = await Promise.all([touch("a/Severance.S02E01.mkv"), touch("a/Severance.S02E02.mkv")]);
+    const job = await jobs.create({ paths, config: config({ template: { episode: "{n} [imdbid-{imdb}]/{s00e00}" } }) });
+    await jobs.idle();
+    const [one, two] = allItems(db, job.id);
+    expect(two!.state).toBe("ready");
+    source.details.mockImplementation(async (_, id) => ({
+      ...source.candidate,
+      id,
+      title: "Third Show",
+      ids: { tmdb: id, imdb: id === "44" ? "tt4444444" : undefined },
+    }));
+    await expect(jobs.updateItem(one!.id, { match: { kind: "series", id: "43" }, remember: true })).rejects.toThrow(/requiredId/);
+    expect(listOverrides(db)).toHaveLength(0);
+    const updated = await jobs.updateItem(two!.id, { match: { kind: "series", id: "44" }, approve: true });
+    expect(updated.targetPath).toContain("Third Show [imdbid-tt4444444]");
+    await jobs.executeNow(job.id, { itemIds: [updated.id] });
+    expect(await exists(two!.targetPath!)).toBe(false);
+    expect(await exists(updated.targetPath!)).toBe(true);
+  });
+
+  it("trennt unerkannte Serien nach Quelle und lehnt gemischte Zuordnungen vor dem Speichern ab", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    const tmdb = syntheticSeries("tmdb", completeEpisodes);
+    seerr.searchSeries.mockResolvedValue([]);
+    tmdb.searchSeries.mockResolvedValue([]);
+    jobs = new JobService({ db, bus, provider: (_, choice) => (choice?.series === "seerr" ? seerr.provider : tmdb.provider), log, notify });
+    const ids: number[] = [];
+    for (const provider of ["seerr", "tmdb"] as const) {
+      const file = await touch(`${provider}/Sevrnc.S02E01.mkv`);
+      const job = await jobs.create({ paths: [file], config: config({ provider }), kind: "watch" });
+      await jobs.idle();
+      ids.push(allItems(db, job.id)[0]!.id);
+    }
+    expect(inboxGroups(db, 0.9).groups).toHaveLength(2);
+    await expect(jobs.assign(ids, { id: "42", kind: "series" }, true)).rejects.toThrow(/rematchSource/);
+    await expect(
+      assignInbox({ db, jobs } as Runtime, {
+        itemIds: [ids[1]!],
+        match: { id: "42", kind: "series", provider: "seerr" },
+        remember: true,
+      }),
+    ).rejects.toThrow(/rematchSource/);
+    expect(listOverrides(db)).toHaveLength(0);
+    expect(seerr.details).not.toHaveBeenCalled();
+    expect(tmdb.details).not.toHaveBeenCalled();
+  });
+
+  it("meldet den Ausfall der Serienquelle auch bei einer anderen Filmquelle", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    seerr.searchSeries.mockRejectedValue(new Error("synthetic outage"));
+    const provider = new RoutedProvider(syntheticSeries("tmdb", []).provider, seerr.provider);
+    jobs = new JobService({ db, bus, provider: () => provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const file = await touch("a/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [file], config: config(), kind: "watch" });
+    await jobs.idle();
+    jobs.stop();
+    expect(getJob(db, job.id)).toMatchObject({ status: "failed", error: "synthetic outage" });
+  });
+
+  it("behält den Eingang bei abgelehntem Ignorieren und zählt Prüfpflichtige getrennt", async () => {
+    const source = syntheticSeries("seerr", [{ season: 2, episode: 1, title: "Episode 1" }]);
+    jobs = new JobService({ db, bus, provider: () => source.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr" });
+    const file = await touch("a/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [file], config: config({ alwaysReview: true }), kind: "watch" });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    expect(item.matchJson?.review).toBe(true);
+    expect(inboxGroups(db, 0).sure).toBe(0);
+    expect(inboxShares(db, 0)).toEqual({ sure: 0, check: 1, unmatched: 0 });
+    setSettings(db, { seriesProvider: "tmdb" });
+    await expect(jobs.ignore([item.id], true)).rejects.toThrow(/rematchSource/);
+    expect(getItem(db, item.id)?.excluded).toBe(false);
+    expect(listInbox(db)).toHaveLength(1);
+  });
+
+  it("führt nach dem Wechsel in den Regelmodus die fertige Vorschau aus", async () => {
+    const source = syntheticSeries("seerr", [{ season: 2, episode: 1, title: "Episode 1" }]);
+    jobs = new JobService({ db, bus, provider: () => source.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr" });
+    const file = await touch("a/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [file], config: config() });
+    await jobs.idle();
+    expect(allItems(db, job.id)[0]!.matchJson?.review).toBe(true);
+    await jobs.recompute(job.id, { mode: "rules", rules: [{ type: "case", mode: "lower" }] });
+    await jobs.executeNow(job.id);
+    expect(allItems(db, job.id)[0]!.state).toBe("done");
+  });
+
+  it("speichert die Quellen und verwendet die Auftragssprache für Suche und Auswahl", async () => {
+    const synthetic = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => synthetic.provider, log, notify });
+    setSettings(db, { language: "en-US", seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-language");
+    await touch("seerr-language/Severance.S02E01.mkv");
+    const job = await jobs.create({
+      paths: [dir],
+      config: config({ language: "de-DE", autoThreshold: 0, action: "test" }),
+    });
+    await jobs.idle();
+    expect(getJob(db, job.id)!.config.sourceSnapshot).toEqual({ movie: "tmdb", series: "seerr" });
+    expect(synthetic.searchSeries.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+    expect(synthetic.episodes.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+
+    const rt = { db, provider: vi.fn(() => synthetic.provider) } as unknown as Runtime;
+    synthetic.searchSeries.mockClear();
+    await searchMetadata(rt, { q: "Severance", kind: "series", jobId: job.id });
+    expect(synthetic.searchSeries.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+
+    const item = allItems(db, job.id)[0]!;
+    synthetic.details.mockClear();
+    synthetic.episodes.mockClear();
+    await jobs.updateItem(item.id, { match: { id: "42", kind: "series" } });
+    expect(synthetic.details.mock.calls[0]?.[2]).toMatchObject({ language: "de-DE" });
+    expect(synthetic.episodes.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+  });
+
+  it("zeigt bei gleicher ID keinen Treffer aus einem anderen Katalog in der Auswahl", async () => {
+    const tmdb = syntheticSeries("tmdb", completeEpisodes);
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => tmdb.provider, log, notify });
+    setSettings(db, { seriesProvider: "tmdb", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-picker-identity");
+    await touch("seerr-picker-identity/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "test" }) });
+    await jobs.idle();
+    const rt = { db, provider: vi.fn(() => seerr.provider) } as unknown as Runtime;
+    await expect(searchMetadata(rt, { q: "Severance", kind: "series", jobId: job.id })).rejects.toThrow(/jobs_error_rematchSource/);
+    seerr.searchSeries.mockResolvedValueOnce([{ ...seerr.candidate, kind: "movie" as const }]);
+    await expect(searchMetadata(rt, { q: "Severance", kind: "series", jobId: job.id })).rejects.toThrow(/jobs_error_rematchSource/);
+    expect(seerr.details).not.toHaveBeenCalled();
+    expect(seerr.episodes).not.toHaveBeenCalled();
+  });
+
+  it("fordert bei einem neuen unvollständigen Treffer trotz gleichzeitiger Freigabe eine getrennte Prüfung", async () => {
+    const synthetic = syntheticSeries("seerr", [{ season: 2, episode: 1, title: "One" }]);
+    jobs = new JobService({ db, bus, provider: () => synthetic.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-hold");
+    await touch("seerr-hold/Severance.S02E01E02.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "test" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    expect(item).toMatchObject({ state: "needs_review", approved: false });
+    expect((item.matchJson as { review?: boolean }).review).toBe(true);
+
+    addToInbox(db, item.id, "hold");
+    const rt = { db, jobs } as unknown as Runtime;
+    expect(await approveInbox(rt, { minConfidence: 0 })).toEqual({ approved: 0, done: 0 });
+    expect(getItem(db, item.id)).toMatchObject({ state: "needs_review", approved: false });
+
+    const manuallyCorrected = await jobs.updateItem(item.id, { targetPath: "custom/old-name.mkv", approve: true });
+    expect(manuallyCorrected).toMatchObject({ state: "ready", approved: true });
+    const incomplete = await jobs.updateItem(item.id, { match: { id: "42", kind: "series" }, approve: true });
+    expect(incomplete).toMatchObject({ state: "needs_review", approved: false, overrideTarget: null });
+    expect(incomplete.targetPath).not.toContain("custom/old-name.mkv");
+    expect((incomplete.matchJson as { review?: boolean }).review).toBe(true);
+    expect((await jobs.updateItem(item.id, { approve: true })).state).toBe("ready");
+  });
+
+  it("verlangt nach gleichzeitiger Zieländerung und Freigabe eine eigene Prüfung oder vollständige Korrektur", async () => {
+    const synthetic = syntheticSeries("seerr", [{ season: 2, episode: 1, title: "One" }]);
+    jobs = new JobService({ db, bus, provider: () => synthetic.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-combined-hold");
+    await touch("seerr-combined-hold/Severance.S02E01E02.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+
+    const combined = await jobs.updateItem(item.id, {
+      match: { id: "42", kind: "series" },
+      targetPath: "custom/combined.mkv",
+      approve: true,
+    });
+    expect(combined).toMatchObject({ state: "needs_review", approved: false });
+    expect(combined.overrideTarget).toBe(path.join(media(), "custom/combined.mkv"));
+    expect((combined.matchJson as { review?: boolean }).review).toBe(true);
+    // Simulate a stale persisted ready row: overrideTarget alone must not bypass the hold.
+    updateDbItem(db, item.id, { state: "ready" });
+    await expect(jobs.executeNow(job.id)).rejects.toThrow(/reviewRequired/);
+    await jobs.idle();
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+    expect(await exists(item.sourcePath)).toBe(true);
+    expect(await exists(combined.targetPath!)).toBe(false);
+    expect(getItem(db, item.id)).toMatchObject({ state: "ready", approved: false });
+
+    const approved = await jobs.updateItem(item.id, { approve: true });
+    expect(approved).toMatchObject({ state: "ready", approved: true });
+
+    synthetic.episodes.mockImplementation(async () => completeEpisodes);
+    const corrected = await jobs.updateItem(item.id, {
+      match: { id: "42", kind: "series" },
+      targetPath: "custom/complete.mkv",
+      approve: true,
+    });
+    expect(corrected).toMatchObject({ state: "ready", approved: true });
+    expect((corrected.matchJson as { review?: boolean }).review).not.toBe(true);
+  });
+
+  it("legt einen bereits freigegebenen Treffer bei reiner Schwellenwertprüfung nicht wieder vor", async () => {
+    const synthetic = syntheticSeries("seerr", [{ season: 2, episode: 1, title: "One" }]);
+    jobs = new JobService({ db, bus, provider: () => synthetic.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-approved-hold-inbox");
+    await touch("seerr-approved-hold-inbox/Severance.S02E01E02.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    const approved = await jobs.updateItem(item.id, { targetPath: "custom/approved.mkv", approve: true });
+    expect(approved).toMatchObject({ state: "ready", approved: true });
+    addToInbox(db, item.id, "held");
+    const before = getItem(db, item.id)!;
+    const rt = { db, jobs } as unknown as Runtime;
+    expect(await approveInbox(rt, { minConfidence: 0 })).toEqual({ approved: 0, done: 0 });
+    expect(getItem(db, item.id)).toEqual(before);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+  });
+
+  it("stoppt bei fehlender Pflicht-ID und lässt nach Behebung eine neue Vorschau zu", async () => {
+    const synthetic = syntheticSeries("seerr", completeEpisodes);
+    synthetic.details.mockImplementation(async () => {
+      throw new Error("synthetic Seerr outage");
+    });
+    jobs = new JobService({ db, bus, provider: () => synthetic.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-recovery");
+    await touch("seerr-recovery/Severance.S02E01.mkv");
+    const jobConfig = config({
+      template: { episode: "{n} [imdbid-{imdb}]/{s00e00}" },
+      autoThreshold: 0,
+      action: "copy",
+    });
+    const failed = await jobs.create({ paths: [dir], config: jobConfig });
+    await jobs.idle();
+    expect(getJob(db, failed.id)!.status).toBe("failed");
+    expect(await fs.readdir(media())).toEqual([]);
+    expect(listOperations(db, { jobId: failed.id })).toEqual([]);
+
+    synthetic.details.mockImplementation(async () => ({ ...synthetic.candidate, ids: { tmdb: "42", imdb: "tt42" } }));
+    const recovered = await jobs.create({ paths: [dir], config: jobConfig });
+    await jobs.idle();
+    expect(getJob(db, recovered.id)!.status).toBe("ready");
+    const item = allItems(db, recovered.id)[0]!;
+    expect(item.state).toBe("ready");
+    expect(item.targetPath).toContain("tt42");
+    await jobs.executeNow(recovered.id);
+    expect(await exists(item.targetPath!)).toBe(true);
+  });
+
+  it.each(["search", "episodes"] as const)(
+    "stoppt automatisches Ausführen bei Seerr-%s-Fehler und erholt sich ohne Fallback",
+    async (stage) => {
+      const seerr = syntheticSeries("seerr", completeEpisodes);
+      const tmdb = syntheticSeries("tmdb", completeEpisodes);
+      const failure = new Error(`synthetic Seerr ${stage} outage`);
+      if (stage === "search") seerr.searchSeries.mockRejectedValueOnce(failure);
+      else seerr.episodes.mockRejectedValueOnce(failure);
+      jobs = new JobService({
+        db,
+        bus,
+        provider: (settings) => (settings.seriesProvider === "seerr" ? seerr.provider : tmdb.provider),
+        log,
+        notify,
+      });
+      setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+      const dir = path.join(tmp, `seerr-${stage}-failure`);
+      await touch(`seerr-${stage}-failure/Severance.S02E01.mkv`);
+      const jobConfig = config({ autoThreshold: 0, action: "copy" });
+      const failed = await jobs.create({ paths: [dir], config: jobConfig, kind: "watch" });
+      await jobs.idle();
+      expect(getJob(db, failed.id)).toMatchObject({ status: "failed", error: expect.stringContaining(failure.message) });
+      expect(tmdb.searchSeries).not.toHaveBeenCalled();
+      expect(tmdb.episodes).not.toHaveBeenCalled();
+      expect(await fs.readdir(media())).toEqual([]);
+      expect(listOperations(db, { jobId: failed.id })).toEqual([]);
+
+      const recovered = await jobs.create({ paths: [dir], config: jobConfig });
+      await jobs.idle();
+      expect(getJob(db, recovered.id)!.status).toBe("ready");
+      const item = allItems(db, recovered.id)[0]!;
+      expect(item.state).toBe("ready");
+      await jobs.executeNow(recovered.id);
+      expect(await exists(item.targetPath!)).toBe(true);
+      expect(tmdb.searchSeries).not.toHaveBeenCalled();
+      expect(tmdb.episodes).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { initial: "seerr" as const, next: "tmdb" as const },
+    { initial: "tmdb" as const, next: "seerr" as const },
+  ])("stoppt nach dem Wechsel von $initial zu $next vor Suche, Freigabe und Dateiaktion", async ({ initial, next }) => {
+    const synthetic = syntheticSeries(initial, completeEpisodes);
+    const provider = vi.fn(() => synthetic.provider);
+    jobs = new JobService({ db, bus, provider, log, notify });
+    setSettings(db, { seriesProvider: initial, movieProvider: "tmdb" });
+    const dir = path.join(tmp, `seerr-drift-${initial}`);
+    await touch(`seerr-drift-${initial}/Severance.S02E01.mkv`);
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    expect(item.state).toBe("ready");
+    setSettings(db, { seriesProvider: next });
+    provider.mockClear();
+    synthetic.searchSeries.mockClear();
+    synthetic.details.mockClear();
+    synthetic.episodes.mockClear();
+    const rt = { db, provider } as unknown as Runtime;
+
+    expect(() => searchMetadata(rt, { q: "Severance", kind: "series", jobId: job.id })).toThrow(/jobs_error_rematchSource/);
+    await expect(jobs.recompute(job.id)).rejects.toThrow(/jobs_error_rematchSource/);
+    await expect(jobs.updateItem(item.id, { match: { id: "42", kind: "series" } })).rejects.toThrow(/jobs_error_rematchSource/);
+    await expect(jobs.approve([item.id])).rejects.toThrow(/jobs_error_rematchSource/);
+    expect(() => jobs.executeNow(job.id)).toThrow(/jobs_error_rematchSource/);
+    expect(provider).not.toHaveBeenCalled();
+    expect(synthetic.searchSeries).not.toHaveBeenCalled();
+    expect(synthetic.details).not.toHaveBeenCalled();
+    expect(synthetic.episodes).not.toHaveBeenCalled();
+    expect(await exists(item.sourcePath)).toBe(true);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+  });
+
+  it("stoppt beim Quellenwechsel während der Konfliktprüfung", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-drift-conflict-check");
+    await touch("seerr-drift-conflict-check/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    const before = item.targetPath;
+    const original = preview.markExisting;
+    const spy = vi.spyOn(preview, "markExisting").mockImplementation(async (items, action) => {
+      setSettings(db, { seriesProvider: "tmdb" });
+      return original(items, action);
+    });
+    try {
+      await expect(jobs.recompute(job.id, { template: { episode: "{n} changed/{s00e00}" } })).rejects.toThrow(/jobs_error_rematchSource/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(getItem(db, item.id)!.targetPath).toBe(before);
+  });
+
+  it("erkennt den Quellenwechsel auch bei falsch gespeicherter Medienart", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-wrong-stored-kind");
+    await touch("seerr-wrong-stored-kind/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    const match = item.matchJson!;
+    updateDbItem(db, item.id, {
+      matchJson: { ...match, best: { ...match.best!, provider: "tmdb", kind: "movie" as const } },
+    });
+    setSettings(db, { seriesProvider: "tmdb" });
+    seerr.searchSeries.mockClear();
+    seerr.details.mockClear();
+    seerr.episodes.mockClear();
+    await expect(Promise.resolve().then(() => jobs.executeNow(job.id))).rejects.toThrow(/jobs_error_rematchSource/);
+    expect(seerr.searchSeries).not.toHaveBeenCalled();
+    expect(seerr.details).not.toHaveBeenCalled();
+    expect(seerr.episodes).not.toHaveBeenCalled();
+    expect(await exists(item.sourcePath)).toBe(true);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+  });
+
+  it("stoppt nach der Wahl eines freien Ziels, wenn die Quelle gewechselt hat", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const makeJob = async (iteration: number) => {
+      const dir = path.join(tmp, `race-main-${iteration}`);
+      await touch(`race-main-${iteration}/Severance.S02E01.mkv`);
+      const job = await jobs.create({
+        paths: [dir],
+        config: config({
+          autoThreshold: 0,
+          action: "copy",
+          conflictPolicy: "suffix",
+          targetRoot: path.join(tmp, `race-main-media-${iteration}`),
+        }),
+      });
+      await jobs.idle();
+      const item = allItems(db, job.id)[0]!;
+      const targets = await conflictingTargets(item.targetPath!);
+      return { job, item, targets };
+    };
+    const { job, targets } = await makeJob(1);
+    await changeSourceDuringPlacement(job.id, targets.suffix);
+    expect(await exists(targets.suffix)).toBe(false);
+    expect((await fs.readdir(targets.directory)).sort()).toEqual(targets.entries);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+
+    setSettings(db, { seriesProvider: "seerr" });
+    const control = await makeJob(2);
+    await jobs.executeNow(control.job.id);
+    expect(listOperations(db, { jobId: control.job.id })).toHaveLength(1);
+    expect(await exists(control.targets.suffix)).toBe(true);
+  });
+
+  it("prüft die Quelle unmittelbar vor dem Schreiben der Hauptdatei erneut", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    const probe = vi.fn(async (_file: string) => undefined);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify, probe });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-drift-main-operation");
+    await touch("seerr-drift-main-operation/Severance.S02E01.mkv");
+    const job = await jobs.create({
+      paths: [dir],
+      config: config({ autoThreshold: 0, action: "copy", conflictPolicy: "keep-better" }),
+    });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    await fs.mkdir(path.dirname(item.targetPath!), { recursive: true });
+    await fs.writeFile(item.targetPath!, "old");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let started!: () => void;
+    const qualityStarted = new Promise<void>((resolve) => (started = resolve));
+    const spy = probe.mockImplementation(async () => {
+      started();
+      await gate;
+      setSettings(db, { seriesProvider: "tmdb" });
+      return undefined;
+    });
+    try {
+      const execution = jobs.executeNow(job.id);
+      await qualityStarted;
+      release();
+      await expect(execution).rejects.toThrow(/jobs_error_rematchSource/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await fs.readFile(item.targetPath!, "utf8")).toBe("old");
+    expect(await exists(item.sourcePath)).toBe(true);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+  });
+
+  it("stoppt beim Quellenwechsel vor der Aktion für die Begleitdatei", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-drift-companion");
+    await touch("seerr-drift-companion/Severance.S02E01.mkv");
+    await touch("seerr-drift-companion/Severance.S02E01.de.srt");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    const companion = item.companions[0]!;
+    const insert = repo.insertOperation;
+    const spy = vi.spyOn(repo, "insertOperation").mockImplementation((tx, record) => {
+      const saved = insert(tx, record);
+      if (saved.toPath === item.targetPath) setSettings(db, { seriesProvider: "tmdb" });
+      return saved;
+    });
+    try {
+      await expect(jobs.executeNow(job.id)).rejects.toThrow(/jobs_error_rematchSource/);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await exists(item.targetPath!)).toBe(true);
+    expect(await exists(companion.to)).toBe(false);
+    expect(listOperations(db, { jobId: job.id }).some((operation) => operation.toPath === companion.to)).toBe(false);
+  });
+
+  it("behält den Verlauf der Hauptdatei bei einem Quellenwechsel vor dem Schreiben des Untertitels", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const makeJob = async (iteration: number) => {
+      const dir = path.join(tmp, `race-companion-${iteration}`);
+      await touch(`race-companion-${iteration}/Severance.S02E01.mkv`);
+      await touch(`race-companion-${iteration}/Severance.S02E01.de.srt`);
+      const job = await jobs.create({
+        paths: [dir],
+        config: config({
+          autoThreshold: 0,
+          action: "copy",
+          conflictPolicy: "suffix",
+          targetRoot: path.join(tmp, `race-companion-media-${iteration}`),
+        }),
+      });
+      await jobs.idle();
+      const item = allItems(db, job.id)[0]!;
+      const mainTargets = await conflictingTargets(item.targetPath!);
+      const companion = item.companions[0]!;
+      const companionTargets = await conflictingTargets(companion.to);
+      return { job, item, companion, mainTargets, companionTargets };
+    };
+    const { job, companion, mainTargets, companionTargets } = await makeJob(1);
+    await changeSourceDuringPlacement(job.id, companionTargets.suffix);
+    expect(await exists(companionTargets.suffix)).toBe(false);
+    expect(await exists(companion.from)).toBe(true);
+    expect(listOperations(db, { jobId: job.id }).map((op) => op.toPath)).toEqual([mainTargets.suffix]);
+
+    setSettings(db, { seriesProvider: "seerr" });
+    const control = await makeJob(2);
+    await jobs.executeNow(control.job.id);
+    expect(listOperations(db, { jobId: control.job.id })).toHaveLength(2);
+    expect(await exists(control.mainTargets.suffix)).toBe(true);
+    expect(await exists(control.companionTargets.suffix)).toBe(true);
+  });
+
+  it("prüft die Quelle unmittelbar vor dem Schreiben der Begleitdatei erneut", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    jobs = new JobService({ db, bus, provider: () => seerr.provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-drift-companion-operation");
+    await touch("seerr-drift-companion-operation/Severance.S02E01.mkv");
+    await touch("seerr-drift-companion-operation/Severance.S02E01.de.srt");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const item = allItems(db, job.id)[0]!;
+    const companion = item.companions[0]!;
+    await changeSourceDuringPlacement(job.id, companion.to);
+    expect(await exists(companion.from)).toBe(true);
+    expect(await exists(companion.to)).toBe(false);
+    expect(listOperations(db, { jobId: job.id }).some((operation) => operation.toPath === companion.to)).toBe(false);
+  });
+
+  it("bricht bei einem Quellenwechsel während der Suche vor der nächsten Abfrage ab", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    const tmdb = syntheticSeries("tmdb", completeEpisodes);
+    let announceSearch!: () => void;
+    const searchStarted = new Promise<void>((resolve) => (announceSearch = resolve));
+    let releaseSearch!: () => void;
+    const searchGate = new Promise<void>((resolve) => (releaseSearch = resolve));
+    seerr.searchSeries.mockImplementation(async () => {
+      announceSearch();
+      await searchGate;
+      return [seerr.candidate];
+    });
+    jobs = new JobService({
+      db,
+      bus,
+      provider: (settings) => (settings.seriesProvider === "seerr" ? seerr.provider : tmdb.provider),
+      log,
+      notify,
+    });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-drift-during-search");
+    await touch("seerr-drift-during-search/Severance.S02E01.mkv");
+    const job = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }), kind: "watch" });
+    await searchStarted;
+    setSettings(db, { seriesProvider: "tmdb" });
+    releaseSearch();
+    await jobs.idle();
+    expect(getJob(db, job.id)).toMatchObject({ status: "failed", error: expect.stringContaining("jobs_error_rematchSource") });
+    expect(seerr.episodes).not.toHaveBeenCalled();
+    expect(tmdb.searchSeries).not.toHaveBeenCalled();
+    expect(allItems(db, job.id)[0]!.matchJson).toBeNull();
+    expect(await fs.readdir(media())).toEqual([]);
+    expect(listOperations(db, { jobId: job.id })).toEqual([]);
+  });
+
+  it("blockiert kollidierende ID 42 beim Quellwechsel und bindet sie nicht an TMDB", async () => {
+    const seerr = syntheticSeries("seerr", completeEpisodes);
+    const tmdb = syntheticSeries(
+      "tmdb",
+      completeEpisodes.map((episode) => ({ ...episode, title: `TMDB ${episode.title}` })),
+    );
+    const provider = vi.fn<(settings: Settings, choice?: ProviderChoice) => MetadataProvider>((settings, choice) => {
+      const bySource = (source: string) => (source === "seerr" ? seerr.provider : tmdb.provider);
+      return new RoutedProvider(bySource(settings.movieProvider ?? "tmdb"), bySource(choice?.series ?? settings.seriesProvider ?? "tmdb"));
+    });
+    jobs = new JobService({ db, bus, provider, log, notify });
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-colliding-id");
+    await touch("seerr-colliding-id/Severance.S02E01.mkv");
+    await touch("seerr-colliding-id/Severance.S02E02.mkv");
+    const oldJob = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const oldItem = allItems(db, oldJob.id)[0]!;
+    expect((oldItem.matchJson as { best: { provider: string } }).best.provider).toBe("seerr");
+    const beforeDrift = allItems(db, oldJob.id).map((item) => item.matchJson);
+
+    setSettings(db, { seriesProvider: "tmdb" });
+    provider.mockClear();
+    for (const synthetic of [seerr, tmdb]) {
+      synthetic.searchSeries.mockClear();
+      synthetic.details.mockClear();
+      synthetic.episodes.mockClear();
+    }
+    const rt = { db, provider } as unknown as Runtime;
+    expect(() => searchMetadata(rt, { q: "Severance", kind: "series", jobId: oldJob.id })).toThrow(/jobs_error_rematchSource/);
+    await expect(jobs.updateItem(oldItem.id, { match: { id: "42", kind: "series" } })).rejects.toThrow(/jobs_error_rematchSource/);
+    await expect(jobs.approve([oldItem.id])).rejects.toThrow(/jobs_error_rematchSource/);
+    expect(() => jobs.executeNow(oldJob.id)).toThrow(/jobs_error_rematchSource/);
+    expect(allItems(db, oldJob.id).map((item) => item.matchJson)).toEqual(beforeDrift);
+    expect(provider).not.toHaveBeenCalled();
+    expect(seerr.details).not.toHaveBeenCalled();
+    expect(tmdb.details).not.toHaveBeenCalled();
+
+    const fresh = await jobs.create({ paths: [dir], config: config({ autoThreshold: 0, action: "copy" }) });
+    await jobs.idle();
+    const freshItem = allItems(db, fresh.id)[0]!;
+    expect((freshItem.matchJson as { best: { provider: string } }).best.provider).toBe("tmdb");
+    expect(tmdb.searchSeries).toHaveBeenCalled();
+    expect(seerr.searchSeries).not.toHaveBeenCalled();
+    expect(getJob(db, fresh.id)!.config.sourceSnapshot).toEqual({ movie: "tmdb", series: "tmdb" });
   });
 });

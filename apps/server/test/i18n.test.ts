@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { msg } from "@namarr/core/i18n";
+import { SeerrError } from "@namarr/providers";
 import { describe, expect, it } from "vitest";
 import { localizeIn } from "~/lib/i18n";
 import { uiLangFrom } from "~/server/lang.server";
@@ -41,6 +42,23 @@ describe("messages/*.json", () => {
     expect(german).toEqual([]);
   });
 
+  it("Die Seerr-Einstellungen sind immer sichtbar und brauchen keinen Text zum Aufklappen", () => {
+    expect(de.settings_seerrUrl).toBe("Seerr-IP/URL");
+    expect(de.settings_seerrToken).toBe("Seerr-API-Token");
+    expect(en.settings_seerrUrl).toBe("Seerr IP/URL");
+    expect(en.settings_seerrToken).toBe("Seerr API token");
+    for (const removed of [
+      "settings_seerrDestination",
+      "settings_seerrReadOnly",
+      "settings_seerrRestart",
+      "settings_seerrExpand",
+      "settings_seerrCollapse",
+    ]) {
+      expect(removed in en).toBe(false);
+      expect(removed in de).toBe(false);
+    }
+  });
+
   it("jede Meldung wird verwendet, jeder verwendete Schlüssel existiert", () => {
     const ui = sources(join(here, "src"));
     const server = ["src", "../../packages/core/src", "../../packages/providers/src", "../../packages/db/src"]
@@ -57,6 +75,11 @@ describe("messages/*.json", () => {
 });
 
 describe("Server-Texte", () => {
+  it("übersetzt auch den Seerr-Fehler einer fehlgeschlagenen Vorschau", () => {
+    const error = new SeerrError("access", 403);
+    expect(localizeIn(error.message, "de")).toBe("Seerr: der Zugriff wurde verweigert");
+    expect(localizeIn(error.message, "en")).toBe("Seerr: access was denied");
+  });
   it("kommen in der Sprache des Betrachters, auch verschachtelt und neben altem Format", () => {
     const reason = `${msg("fileops_conflict_existingBetter")} (${msg("quality_resolution")}: 720p vs 1080p)`;
     expect(localizeIn(reason, "de")).toBe("Vorhandene Datei ist besser (Auflösung: 720p vs 1080p)");

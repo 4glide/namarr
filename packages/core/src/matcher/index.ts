@@ -5,8 +5,12 @@ import { type AlbumFile, matchAlbum } from "../music/match.ts";
 import { pacer } from "../pace.ts";
 import { behindGroup, isExactlyShort, isShortFor, joined, withoutTail } from "../parser/index.ts";
 import type { AlbumTrack, EpisodeInfo, EpisodeOrder, FolderHint, MediaCandidate, MetadataProvider, Parsed } from "../types.ts";
+import { entryParsed } from "./entry.ts";
+import { applySeerrReview } from "./seerr-review.ts";
 import { normalizeTitle, titleSimilarity } from "./similarity.ts";
 
+export { entryParsed } from "./entry.ts";
+export * from "./seerr-review.ts";
 export * from "./similarity.ts";
 
 export const NO_MATCH = msg("matcher_reason_noMatch");
@@ -24,6 +28,16 @@ export const TITLE_FROM_FOLDER = msg("matcher_reason_titleFromFolder");
 /** Several entries are called like that, and the one people know was taken. */
 export const KNOWN_TITLE = msg("matcher_reason_knownTitle");
 export const FOLDER_SHARED = msg("matcher_reason_folderShared");
+
+export const REVIEW_REQUIRED = msg("matcher_reason_reviewRequired");
+/** A saved identity cannot be enriched through a different provider or media kind. */
+export class ProviderIdentityError extends Error {
+  override name = "ProviderIdentityError";
+
+  constructor() {
+    super("Provider identity changed; rematch required");
+  }
+}
 
 export const AUTO_THRESHOLD = 0.9;
 export const SUGGEST_THRESHOLD = 0.6;
@@ -46,6 +60,7 @@ export type MatchResult = {
   confidence: number;
   reasons: string[];
   overridden?: boolean;
+  review?: boolean;
   /** Albums: the track of the release this file is. */
   track?: AlbumTrack;
   /** Albums: the file is on no track of the release (a hidden or bonus track); `track` holds its own numbering. */
@@ -73,7 +88,7 @@ export type MatchOptions = {
   /** Called after each group, for progress reporting. */
   onProgress?: (done: number, total: number) => void;
   /** A title whose lookup failed; its files get `sourceFailed`, the other titles go on. */
-  onError?: (error: unknown, title: string) => void;
+  onError?: (error: unknown, title: string, kind: "series" | "movie" | "album") => void;
 };
 
 /** "2nd Season", "Season 2", "Staffel 2", "II", a trailing "2": which season a title names. */
@@ -349,12 +364,6 @@ function findOverride(parsed: Parsed, overrides: MatchOverride[] | undefined, pr
     return normalizeTitle(withYear[1]!) === title && (parsed.year === undefined || parsed.year === Number(withYear[2]));
   });
   return fitting.find((o) => parsed.year !== undefined && o.pattern.endsWith(`(${parsed.year})`)) ?? fitting[0];
-}
-
-/** AniDB and co.: the entry is the season, so S02E05 is episode 5 of whatever entry was chosen. */
-export function entryParsed(candidate: MediaCandidate, parsed: Parsed): Parsed {
-  const season = parsed.season;
-  return candidate.seasonsAsEntries && season !== undefined && season > 1 ? { ...parsed, season: 1 } : parsed;
 }
 
 /** Episodes by absolute number; without absolute numbers from the source, counted through all regular seasons. */
@@ -640,10 +649,11 @@ async function matchByName(
     return promise;
   };
   /** Only the seasons the files name (a 30-season show is 30 requests otherwise); all when unsure. */
-  const loadEpisodes = async (id: string, seasons?: Set<number>) => {
+  const loadEpisodes = async (id: string, seasons?: Set<number>, keepDuplicates = false) => {
     if (!seasons) return loadSeason(id);
     const lists = await Promise.all([...seasons].map((n) => loadSeason(id, n)));
     // A source that ignores `season` returns everything each time: once is enough.
+    if (keepDuplicates) return lists.flat();
     const seen = new Set<string>();
     return lists.flat().filter((e) => {
       const key = `${e.season}x${e.episode}`;
@@ -756,7 +766,7 @@ async function matchByName(
       group.items.some((i) => i.parsed.season === undefined || i.parsed.absolute !== undefined)
         ? undefined
         : new Set(group.items.map((i) => i.parsed.season!));
-    const episodes = best && kind === "series" ? await loadEpisodes(best.id, seasons) : [];
+    const episodes = best && kind === "series" ? await loadEpisodes(best.id, seasons, best.provider === "seerr") : [];
     const together = new Map<number | undefined, number[]>();
     for (const { parsed } of group.items) {
       const numbers = together.get(parsed.season);
@@ -804,6 +814,7 @@ async function matchByName(
           result.confidence = Math.min(result.confidence, ASSUMED);
         }
         if (item.parsed.episodes.length > 1) result.reasons.push(DOUBLE_EPISODE);
+        Object.assign(result, applySeerrReview(result, item.parsed, episodes, override?.seasonOffset));
       }
       if (item.parsed.folderGuess && !override && !byId) {
         const isSure = best !== undefined && namesFilm(item.parsed, best);
@@ -820,7 +831,7 @@ async function matchByName(
     try {
       await (group.kind === "album" ? matchAlbumGroup(group) : matchVideoGroup(group, group.kind));
     } catch (e) {
-      options.onError?.(e, group.title);
+      options.onError?.(e, group.title, group.kind);
       for (const item of group.items)
         results.set(item.key, { episodes: [], alternatives: [], confidence: 0, reasons: [SOURCE_FAILED], sourceFailed: true });
     }
@@ -842,14 +853,23 @@ const STALLED_MS = 5000;
 export async function loadDetails(
   matches: MatchResult[],
   provider: MetadataProvider,
-  options: { language?: string; full?: boolean; stalledMs?: number; onError?: (error: unknown, title: string) => void } = {},
+  options: {
+    language?: string;
+    full?: boolean;
+    stalledMs?: number;
+    onError?: (error: unknown, title: string) => void;
+    required?: (match: MatchResult) => boolean;
+  } = {},
 ): Promise<MatchResult[]> {
   const { language, full, stalledMs = STALLED_MS, onError } = options;
   const byTitle = new Map<string, MatchResult[]>();
   for (const m of matches) {
     // Albums: MusicBrainz answers with everything right away
-    if (!m.best || m.best.kind === "album" || (full ? m.best.details : idsLoaded(m.best))) continue;
-    const key = `${m.best.kind}:${m.best.id}`;
+    if (!m.best || m.best.kind === "album") continue;
+    const route = provider.nameFor?.(m.best.kind) ?? provider.name;
+    if (m.best.provider !== route && (m.best.provider === "seerr" || route === "seerr")) throw new ProviderIdentityError();
+    if (!options.required?.(m) && (full ? m.best.details : idsLoaded(m.best))) continue;
+    const key = `${m.best.provider}:${m.best.kind}:${m.best.id}`;
     byTitle.set(key, [...(byTitle.get(key) ?? []), m]);
   }
   if (!byTitle.size) return [];
@@ -877,6 +897,7 @@ export async function loadDetails(
       found = await provider.details(best.kind, best.id, { language, full });
       failures = 0;
     } catch (e) {
+      if (same.some((m) => options.required?.(m))) throw e;
       // 404: the source has no such entry any more, and that is an answer
       if ((e as { status?: number }).status !== 404) {
         failures++;
@@ -884,20 +905,29 @@ export async function loadDetails(
         return;
       }
     }
+    if (
+      found &&
+      (found.provider === "seerr" || best.provider === "seerr") &&
+      (found.provider !== best.provider || found.kind !== best.kind || found.id !== best.id)
+    )
+      throw new ProviderIdentityError();
     if (!open.delete(same)) return;
     alive();
     for (const m of same) {
-      if (!idsLoaded(m.best!)) m.best!.ids = found?.ids ?? {};
+      if (!idsLoaded(m.best!) || options.required?.(m)) m.best!.ids = found?.ids ?? {};
       m.best!.detailsLoaded = true;
       if (full) m.best!.details = found?.details ?? {};
       delete m.detailsFailed;
     }
   };
-  await Promise.race([mapLimit([...open], DETAILS_CONCURRENCY, load), stalled]);
-  stopListening?.();
-  clearTimeout(timer);
-  for (const same of open) for (const m of same) m.detailsFailed = "noAnswer";
-  // Answers that still come are for the next preview, from the cache
-  open.clear();
+  try {
+    await Promise.race([mapLimit([...open], DETAILS_CONCURRENCY, load), stalled]);
+    for (const same of open) for (const m of same) m.detailsFailed = "noAnswer";
+  } finally {
+    stopListening?.();
+    clearTimeout(timer);
+    // Answers that still come are for the next preview, from the cache
+    open.clear();
+  }
   return [...byTitle.values()].flat();
 }

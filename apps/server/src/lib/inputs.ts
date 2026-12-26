@@ -39,9 +39,11 @@ export const jobItemsInput = z.object({
   limit: z.number().int().min(1).max(5000).optional(),
 });
 
+const pickedMatch = z.object({ id: z.string(), kind: z.enum(["movie", "series", "album"]), provider: z.string().min(1) });
+
 export const updateItemInput = z.object({
   itemId: id,
-  match: z.object({ id: z.string(), kind: z.enum(["movie", "series", "album"]) }).optional(),
+  match: pickedMatch.extend({ provider: pickedMatch.shape.provider.optional() }).optional(),
   targetPath: z.string().max(4096).nullable().optional(),
   excluded: z.boolean().optional(),
   remember: z.boolean().optional(),
@@ -92,7 +94,7 @@ export const ignoreInboxInput = z.object({ itemIds: z.array(id).min(1), undo: z.
 
 export const assignInboxInput = z.object({
   itemIds: z.array(id).min(1),
-  match: z.object({ id: z.string(), kind: z.enum(["movie", "series", "album"]) }),
+  match: pickedMatch,
   remember: z.boolean().optional(),
 });
 

@@ -1,10 +1,11 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { EpisodeInfo, MediaCandidate, MetadataProvider } from "@namarr/core";
 import { Unpacker } from "@namarr/core";
 import { type Db, openDatabase, setSettings } from "@namarr/db";
-import { DemoProvider, MemoryCache } from "@namarr/providers";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { DemoProvider, MemoryCache, RoutedProvider } from "@namarr/providers";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readEnv } from "~/server/env.server";
 import { EventBus } from "~/server/events.server";
 import { JobService } from "~/server/jobs.server";
@@ -26,12 +27,15 @@ const exists = (p: string) =>
     () => false,
   );
 
-function runtimeWith(env: Record<string, string> = {}): Runtime {
+function runtimeWith(env: Record<string, string> = {}, provider: () => MetadataProvider | undefined = () => new DemoProvider()): Runtime {
   const bus = new EventBus();
-  const provider = () => new DemoProvider();
   const jobs = new JobService({ db, bus, provider, log, notify: async () => {} });
   return {
     env: readEnv(env),
+    reloadSeerr: vi.fn(),
+    seerrDestinationSafe: () => false,
+    seerrUrlOverride: false,
+    seerrTokenOverride: false,
     db,
     bus,
     cache: new MemoryCache(),
@@ -44,6 +48,25 @@ function runtimeWith(env: Record<string, string> = {}): Runtime {
     log: log as never,
     startedAt: new Date(),
   };
+}
+
+/** A catalogue with the same numeric ID in both providers makes cross-source fallback visible. */
+function syntheticCatalogue(source: "seerr" | "tmdb", episodeRows: EpisodeInfo[]) {
+  const candidate: MediaCandidate = { provider: source, id: "42", kind: "series", title: "Severance", year: 2022 };
+  const searchSeries = vi.fn(async (..._args: Parameters<MetadataProvider["searchSeries"]>) => [candidate]);
+  const episodes = vi.fn(async (..._args: Parameters<MetadataProvider["episodes"]>) => episodeRows);
+  const details = vi.fn(async (..._args: Parameters<MetadataProvider["details"]>) => ({
+    ...candidate,
+    ids: { tmdb: "42", ...(source === "seerr" ? { imdb: "tt42" } : {}) },
+  }));
+  const provider: MetadataProvider = {
+    name: source,
+    searchMovie: vi.fn(async () => []),
+    searchSeries,
+    episodes,
+    details,
+  };
+  return { provider, candidate, searchSeries, episodes, details };
 }
 
 beforeEach(async () => {
@@ -101,6 +124,10 @@ describe("MCP: Protokoll", () => {
     });
     expect(result).toMatchObject({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "namarr" } });
     expect(result.instructions).toMatch(/create_job/);
+    expect(result.instructions).toMatch(/Seerr/);
+    expect(result.instructions).toMatch(/job's saved source and language/);
+    expect(result.instructions).toMatch(/never falls back to another provider/);
+    expect(result.instructions).toMatch(/Incomplete Seerr episode matches remain held/);
     // Unknown: the newest with initialize (the SDK's), the client decides. The SDK checks the params
     // (capabilities and clientInfo are required by the spec), so they are sent in full.
     const hello = { capabilities: {}, clientInfo: { name: "t", version: "1" } };
@@ -342,5 +369,92 @@ describe("MCP: Tools", () => {
     expect(found.data[0]).toMatchObject({ title: "Severance", kind: "series" });
     const fixed = await call("update_item", { itemId: data.items[0].itemId, excluded: true });
     expect(fixed.data).toMatchObject({ excluded: true, state: "skipped" });
+  });
+
+  it("MCP verwendet die Auftragssprache, verlangt Prüfung unvollständiger Seerr-Folgen und unterstützt Verlauf und Rückgängigmachen", async () => {
+    const seerr = syntheticCatalogue("seerr", [
+      { season: 2, episode: 1, title: "Eins auf Deutsch" },
+      { season: 2, episode: 2, title: "Zwei auf Deutsch" },
+    ]);
+    const tmdb = syntheticCatalogue("tmdb", [{ season: 2, episode: 2, title: "TMDB must not run" }]);
+    rt = runtimeWith({}, () => new RoutedProvider(tmdb.provider, seerr.provider));
+    setSettings(db, { language: "en-US", seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-mcp");
+    await fs.mkdir(dir, { recursive: true });
+    const heldSource = path.join(dir, "Severance.S02E01E03.mkv");
+    const readySource = path.join(dir, "Severance.S02E02.mkv");
+    await fs.writeFile(heldSource, "held");
+    await fs.writeFile(readySource, "ready");
+
+    const preview = await call("create_job", {
+      paths: [dir],
+      targetRoot: media(),
+      provider: "seerr",
+      language: "de-DE",
+    });
+    expect(preview.isError).toBe(false);
+    const held = preview.data.items.find((item: { source: string }) => item.source === heldSource);
+    const ready = preview.data.items.find((item: { source: string }) => item.source === readySource);
+    expect(held).toMatchObject({ state: "needs_review", approved: false });
+    expect(held.episodes).toEqual(["S02E01 Eins auf Deutsch"]);
+    expect(ready).toMatchObject({ state: "ready" });
+    expect(ready.episodes).toEqual(["S02E02 Zwei auf Deutsch"]);
+    expect(seerr.searchSeries.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+    expect(seerr.episodes.mock.calls[0]?.[1]).toMatchObject({ language: "de-DE" });
+
+    const found = await call("search_metadata", { q: "Severance", kind: "series", jobId: preview.data.job.jobId });
+    expect(found.data[0]).toMatchObject({ provider: "seerr", id: "42", kind: "series" });
+    expect(seerr.searchSeries.mock.calls.at(-1)?.[1]).toMatchObject({ language: "de-DE" });
+    const stillHeld = await call("update_item", {
+      itemId: held.itemId,
+      match: { id: "42", kind: "series" },
+      approve: true,
+    });
+    expect(stillHeld.data).toMatchObject({ state: "needs_review", approved: false });
+    expect(await call("list_history")).toMatchObject({ data: [] });
+
+    const target = ready.target;
+    const executed = await call("execute_job", {
+      jobId: preview.data.job.jobId,
+      action: "move",
+      itemIds: [ready.itemId],
+    });
+    expect(executed.data.job.status).toBe("done");
+    expect(await exists(target)).toBe(true);
+    expect(await exists(readySource)).toBe(false);
+    expect(await exists(heldSource)).toBe(true);
+    const history = await call("list_history");
+    expect(history.data).toHaveLength(1);
+    expect(history.data[0]).toMatchObject({ action: "move", from: readySource, to: target, undoneAt: null });
+
+    await call("undo", { jobId: preview.data.job.jobId });
+    expect(await exists(readySource)).toBe(true);
+    expect(await exists(target)).toBe(false);
+    expect(await exists(heldSource)).toBe(true);
+    expect(tmdb.searchSeries).not.toHaveBeenCalled();
+    expect(tmdb.episodes).not.toHaveBeenCalled();
+  });
+
+  it("MCP meldet einen Seerr-Ausfall und kann nach der Behebung eine neue Vorschau erstellen", async () => {
+    const seerr = syntheticCatalogue("seerr", [{ season: 2, episode: 1, title: "Eins" }]);
+    const tmdb = syntheticCatalogue("tmdb", [{ season: 2, episode: 1, title: "TMDB must not run" }]);
+    rt = runtimeWith({}, () => new RoutedProvider(tmdb.provider, seerr.provider));
+    setSettings(db, { language: "en-US", seriesProvider: "seerr", movieProvider: "tmdb" });
+    const dir = path.join(tmp, "seerr-mcp-recovery");
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "Severance.S02E01.mkv"), "recover");
+    seerr.searchSeries.mockRejectedValueOnce(new Error("synthetic MCP Seerr outage"));
+
+    const failed = await call("create_job", { paths: [dir], targetRoot: media(), provider: "seerr", language: "de-DE" });
+    expect(failed.data.job.status).toBe("failed");
+    expect(failed.data.job.error).toContain("synthetic MCP Seerr outage");
+    expect(tmdb.searchSeries).not.toHaveBeenCalled();
+    expect(tmdb.episodes).not.toHaveBeenCalled();
+    expect(await call("list_history")).toMatchObject({ data: [] });
+
+    const recovered = await call("create_job", { paths: [dir], targetRoot: media(), provider: "seerr", language: "de-DE" });
+    expect(recovered.data.job.status).toBe("ready");
+    expect(recovered.data.items[0]).toMatchObject({ state: "ready", match: { provider: "seerr", id: "42" } });
+    expect(tmdb.searchSeries).not.toHaveBeenCalled();
   });
 });

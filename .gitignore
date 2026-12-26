@@ -6,6 +6,10 @@ dist
 .tanstack
 *.tsbuildinfo
 /config
+**/.seerr-token*
+**/seer.token
+**/seerr.token
+**/seerr-api-key
 *.sqlite
 *.sqlite-*
 coverage

@@ -18,6 +18,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { EventBus } from "~/server/events.server";
 import { JobService } from "~/server/jobs.server";
 import type { JobSummary } from "~/server/notify.server";
+import type { ProviderChoice } from "~/server/providers.server";
 
 const ALBUM_ID = "5f3a6d0c-1b52-4e0f-9a4e-0d6e8f4b1c01";
 const TRACKS = [
@@ -193,5 +194,22 @@ describe("Musik-Job: Album wie ein Staffelpaket", () => {
     await jobs.idle();
     const [video] = allItems(db, job.id);
     await expect(jobs.updateItem(video!.id, { match: { id: ALBUM_ID, kind: "album" } })).rejects.toThrow(msg("jobs_error_notMusic"));
+  });
+
+  it("Musik verwendet auch bei eingestelltem Seerr keine Videoquelle", async () => {
+    setSettings(db, { seriesProvider: "seerr", movieProvider: "seerr" });
+    const music = new MusicOnlyProvider(new DemoMusicProvider());
+    const provider = vi.fn((_settings: Settings, choice?: ProviderChoice) => {
+      if (choice?.media !== "music") throw new Error("video provider must not be constructed for a music job");
+      return music;
+    });
+    jobs = new JobService({ db, bus: new EventBus(), provider, log, notify: vi.fn(async () => {}), probe });
+    const job = await jobs.create({ paths: [incoming()], config: config({ action: "test" }) });
+    await jobs.idle();
+    expect(getJob(db, job.id)!.status).toBe("ready");
+    expect(allItems(db, job.id)).toHaveLength(4);
+    expect(allItems(db, job.id).every((item) => item.state === "ready")).toBe(true);
+    expect(provider).toHaveBeenCalled();
+    expect(provider.mock.calls.every(([, choice]) => choice?.media === "music")).toBe(true);
   });
 });

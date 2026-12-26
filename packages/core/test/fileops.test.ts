@@ -1,3 +1,4 @@
+import { mkdirSync, renameSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -42,6 +43,44 @@ function done(r: OperationResult): OperationRecord {
 }
 
 describe("Aktionen", () => {
+  it("meldet bei zurückgezogener Freigabe den neuen Ordner und lässt seinen Ersatz stehen", async () => {
+    const from = await write("in.mkv", "new");
+    const retained: string[] = [];
+    const result = await executeOperation(
+      { action: "move", from, to: p("out/a.mkv") },
+      {
+        beforeWrite: () => {
+          renameSync(p("out"), p("original"));
+          mkdirSync(p("out"));
+          throw new Error("approval expired");
+        },
+        onRetainedDirs: (dirs) => retained.push(...dirs),
+      },
+    );
+    expect(result).toEqual({ status: "failed", error: "approval expired" });
+    expect(await read("in.mkv")).toBe("new");
+    expect((await fs.readdir(tmp)).sort()).toEqual(["in.mkv", "original", "out"]);
+    expect(retained).toEqual([p("out")]);
+  });
+
+  it("bei zurückgezogener Freigabe bleiben Quelle und bisheriges Ziel unberührt", async () => {
+    const from = await write("in.mkv", "new");
+    const to = await write("out.mkv", "old");
+    const result = await executeOperation(
+      { action: "move", from, to },
+      {
+        conflict: "overwrite",
+        beforeWrite: () => {
+          throw new Error("approval expired");
+        },
+      },
+    );
+    expect(result).toEqual({ status: "failed", error: "approval expired" });
+    expect(await read("in.mkv")).toBe("new");
+    expect(await read("out.mkv")).toBe("old");
+    expect((await fs.readdir(tmp)).sort()).toEqual(["in.mkv", "out.mkv"]);
+  });
+
   it("move legt Ordner an und verschiebt", async () => {
     const from = await write("in/a.mkv");
     const record = done(await executeOperation({ from, to: p("out/Show/Season 01/a.mkv"), action: "move" }));

@@ -112,7 +112,13 @@ function confirmed(state: State, found: MatchResult, { reason, ofFile, ofEpisode
   if (isOnlyFolder(state) && !(series ? ofEpisode : ofFile)) confidence = Math.min(confidence, state.limit);
   if (found.reasons.includes(COUNTED)) confidence = Math.min(confidence, state.limit);
   if (same(match.best, best))
-    return { ...match, episodes: found.episodes, confidence: Math.max(match.confidence, confidence), reasons: [...match.reasons, reason] };
+    return {
+      ...match,
+      episodes: found.episodes,
+      confidence: Math.max(match.confidence, confidence),
+      ...(found.review && { review: true }),
+      reasons: found.review ? [...new Set([...match.reasons, ...found.reasons, reason])] : [...match.reasons, reason],
+    };
   return { ...found, alternatives: othersOf(match, best), confidence, reasons: [reason, ...found.reasons] };
 }
 
@@ -147,6 +153,7 @@ export async function askEvidence(
   /** Undefined: goes on with the next one; `final`: this one contradicts the name. */
   type Step = { state: State; final?: boolean } | undefined;
 
+  let lookupKind: FileIdentity["kind"] | undefined;
   const byId = async (state: State, { ids, ...file }: Partial<FileIdentity> & { ids: ExternalIds }, witness: Witness): Promise<Step> => {
     let p = hasNumber(state.parsed) ? state.parsed : (readAsFolder(state.parsed) ?? state.parsed);
     const kind = file.kind ?? state.match.best?.kind ?? (p.kind.value === "episode" ? "series" : "movie");
@@ -158,6 +165,7 @@ export async function askEvidence(
       else if (p.episodes.length && (p.season !== file.season || !p.episodes.includes(file.episode))) return undefined;
       else ofEpisode = p.episodes.length === 1;
     }
+    lookupKind = kind;
     const known = await provider.findById?.(kind, ids, { language: options.language });
     if (!known) return undefined;
     const value = kind === "series" ? "episode" : "movie";
@@ -231,11 +239,13 @@ export async function askEvidence(
   for (const step of steps) {
     if (state.match.confidence >= auto) break;
     try {
+      lookupKind = undefined;
       const next = await step(state);
       if (next) state = next.state;
       if (next?.final) break;
     } catch (e) {
-      options.onError?.(e, state.parsed.title ?? "");
+      const kind = lookupKind ?? state.match.best?.kind ?? (state.parsed.kind.value === "episode" ? "series" : "movie");
+      options.onError?.(e, state.parsed.title ?? "", kind);
     }
   }
   return state.match;

@@ -37,6 +37,7 @@ import {
   updateItem,
 } from "@namarr/db";
 import { FS_CONCURRENCY, type JobServiceDeps, Leaving, movesOf, otherPart, type StoredMatch } from "./job-common.server.ts";
+import { assertSources, guardProvider, missingSeerrId } from "./job-sources.server.ts";
 
 // The parts of a preview: what goes in, and what stands in its way.
 
@@ -98,9 +99,11 @@ export async function loadDetailsFor(
   items: JobItem[],
 ): Promise<{ changed: boolean } | undefined> {
   const config = previewConfig(job.config);
+  const required = (m: MatchResult) => missingSeerrId(job.config, m.best);
   const need = (m: MatchResult) =>
     m.best &&
-    missingDetails(templateFor(config, m.best.kind === "series" ? "episode" : m.best.kind === "album" ? "track" : "movie"), m.best);
+    (missingDetails(templateFor(config, m.best.kind === "series" ? "episode" : m.best.kind === "album" ? "track" : "movie"), m.best) ??
+      (required(m) ? "ids" : undefined));
   const open = items.flatMap((item) => {
     const match = item.matchJson as StoredMatch | null;
     const what = match && !item.excluded && !item.overrideTarget && need(match);
@@ -120,7 +123,8 @@ export async function loadDetailsFor(
       }
       for (const what of ["full", "ids"] as const) {
         const matches = own.filter((o) => o.what === what).map((o) => o.match);
-        await loadDetails(matches, provider, {
+        await loadDetails(matches, guardProvider(deps.db, job.config, provider), {
+          required,
           language: job.config.language ?? settings.language,
           full: what === "full",
           onError: (err, title) => deps.log.error({ err, jobId: job.id, title }, "Metadata source did not give the details of a title"),
@@ -129,6 +133,7 @@ export async function loadDetailsFor(
     }),
   );
   let changed = false;
+  assertSources(job.config, getSettings(deps.db), items);
   deps.db.transaction(() => {
     for (const { item, match } of open) {
       const now = getItem(deps.db, item.id)?.matchJson as StoredMatch | null | undefined;

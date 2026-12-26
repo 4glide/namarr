@@ -3,6 +3,7 @@ import * as path from "node:path";
 import {
   type Action,
   type AlbumFile,
+  applySeerrReview,
   assignParts,
   assignTracks,
   buildPreviewPaced,
@@ -135,8 +136,10 @@ import {
   tidyUp,
   watchOff,
 } from "./job-recovery.server.ts";
+import { assertRequiredIds, assertSources, guardProvider, REMATCH_REQUIRED } from "./job-sources.server.ts";
 import { EMPTY_ARCHIVE, packedFiles } from "./job-unpack.server.ts";
 import { afterExecution, afterInbox, afterUndo, type InboxEntry, type JobSummary } from "./notify.server.ts";
+import { resolveEffectiveSources } from "./providers.server.ts";
 import { byteReporter } from "./transfer.server.ts";
 
 export {
@@ -198,6 +201,22 @@ export class JobService {
 
   private settings() {
     return getSettings(this.deps.db);
+  }
+
+  private assertItemExecutable(item: JobItem, job: Job) {
+    if (job.config.mode === "rules") return;
+    assertSources(job.config, this.settings(), [item]);
+    assertRequiredIds(job.config, [item]);
+    if (item.matchJson?.review && !item.approved) throw new JobError(msg("matcher_reason_reviewRequired"));
+  }
+
+  /** A pathname alone cannot prove that a directory still belongs to this operation. */
+  private reportRetainedDirs(itemId: number, dirs: string[]) {
+    this.deps.log.info({ itemId, directories: dirs }, "Check retained destination directories before manual cleanup");
+    const { db } = this.deps;
+    const item = getItem(db, itemId);
+    const warning = msg("jobs_warning_retainedDirs", { directories: dirs.join(", ") });
+    if (item && !item.reasons.includes(warning)) updateItem(db, itemId, { reasons: [...item.reasons, warning] });
   }
 
   /** `files`: everything that changes files, one after another. `analysis`: scan and match. `archives`: see `undo`. */
@@ -392,6 +411,8 @@ export class JobService {
     }
     if (config.targetRoot) config.targetRoot = await resolveInRoots(config.targetRoot, allowedRoots(settings));
     config.targets = await resolveTargetFolders(config.targets, allowedRoots(settings));
+    if (config.media === "music" || config.mode === "rules") delete config.sourceSnapshot;
+    else config.sourceSnapshot = resolveEffectiveSources(settings, { series: config.provider });
     const job = createJob(this.deps.db, {
       sourcePaths: resolved,
       config,
@@ -519,6 +540,7 @@ export class JobService {
       let matches = new Map<string, MatchResult>();
       if (mode !== "rules") {
         this.progress(job, "matching", 0, files.length);
+        assertSources(job.config, this.settings(), rows);
         const { results, error } = await this.match(
           job,
           rows.map((r, i) => ({ key: String(r.id), parsed: parsed[i]!, file: r.sourcePath })),
@@ -530,6 +552,7 @@ export class JobService {
         if (job.kind === "manual" && error !== undefined && [...results.values()].every((r) => r.sourceFailed)) throw error;
         if (signal.aborted) return this.finishCancelled(job);
         for (let from = 0; from < rows.length; from += CHUNK) {
+          assertSources(job.config, this.settings(), rows.slice(from, from + CHUNK));
           db.transaction(() => {
             for (const r of rows.slice(from, from + CHUNK))
               updateItem(db, r.id, { matchJson: matches.get(String(r.id)) ?? null, state: "matched" });
@@ -551,7 +574,7 @@ export class JobService {
     } catch (e) {
       updateJob(db, jobId, { status: "failed", error: (e as Error).message, finishedAt: new Date() });
       this.deps.bus.emit({ type: "job.progress", jobId, status: "failed", done: 0, total: 0 });
-      if (job.kind === "watch" && !signal.aborted) this.tryAgain(jobId);
+      if (job.kind === "watch" && !signal.aborted && (e as Error).message !== REMATCH_REQUIRED) this.tryAgain(jobId);
       throw e;
     }
   }
@@ -572,16 +595,20 @@ export class JobService {
       return { results: new Map(inputs.map((i) => [i.key, { ...none }])), error: undefined };
     }
     let error: unknown;
-    const results = await matchAll(inputs, provider, {
+    let blockingError: unknown;
+    const results = await matchAll(inputs, guardProvider(this.deps.db, job.config, provider), {
       language: job.config.language ?? settings.language,
       order: job.config.order,
       overrides: listOverrides(this.deps.db),
       onProgress,
-      onError: (e, title) => {
+      onError: (e, title, kind) => {
         error ??= e;
+        if ((e as Error).message === REMATCH_REQUIRED || (kind !== "album" && (provider.nameFor?.(kind) ?? provider.name) === "seerr"))
+          blockingError ??= e;
         this.deps.log.error({ err: e, jobId: job.id, title }, "Metadata source did not answer");
       },
     });
+    if (blockingError) throw blockingError;
     if (job.config.media !== "music") await askFiles({ ...this.deps, probe: asking.probe }, job, inputs, results, provider, asking.signal);
     return { results, error };
   }
@@ -759,6 +786,7 @@ export class JobService {
     // Undone files are back at their source and can be renamed again.
     const open = () => allItems(db, jobId).filter((i) => i.state !== "done" && !isNote(i));
     let items = open();
+    assertSources(job.config, this.settings(), items);
     if (job.config.mode !== "rules") {
       const loaded = await loadDetailsFor(this.deps, job, items);
       // A match chosen meanwhile has details of its own
@@ -771,12 +799,14 @@ export class JobService {
           return again();
       }
     }
+    assertRequiredIds(job.config, items);
     const written = writes(db);
     const inputs = await mapLimit(items, FS_CONCURRENCY, (i) => toInput(i));
     if (job.config.mode !== "media" && needsMetadata(job.config.rules ?? [])) await loadMetadata(this.deps, this.metaCache, inputs);
     const preview = await buildPreviewPaced(inputs, previewConfig(job.config));
     await markExisting(preview, job.config.action);
     const outdated = replacesFiles(job.config.conflictPolicy) ? await markOtherParts(db, preview, items) : new Set<number>();
+    assertSources(job.config, this.settings(), items);
     const changed: number[] = [];
     const current = db.transaction(() => {
       // Other rules or another target meanwhile: these names belong to neither
@@ -838,7 +868,7 @@ export class JobService {
   async updateItem(
     itemId: number,
     change: {
-      match?: { id: string; kind: "movie" | "series" | "album" };
+      match?: { id: string; kind: "movie" | "series" | "album"; provider?: string };
       targetPath?: string | null;
       excluded?: boolean;
       remember?: boolean;
@@ -857,6 +887,8 @@ export class JobService {
       return updateItem(db, itemId, { excluded: change.excluded, state: change.excluded ? "skipped" : "needs_review" })!;
     }
 
+    assertSources(job.config, this.settings(), allItems(db, job.id));
+    let remember: Parameters<typeof saveOverride>[1] | undefined;
     if (change.match) {
       const settings = this.settings();
       const provider = this.deps.provider(settings, {
@@ -868,18 +900,40 @@ export class JobService {
         if (!(item.parsedJson as Parsed | null)?.music) throw new JobError(msg("jobs_error_notMusic"));
         return this.chooseAlbum(item, job, provider, change.match.id, change);
       }
-      const matchFor = await this.chosenMatch(provider, { ...change.match, kind: change.match.kind }, settings.language, job.config.order);
+      if (
+        change.match.provider &&
+        change.match.provider !== resolveEffectiveSources(settings, { series: job.config.provider })[change.match.kind]
+      )
+        throw new JobError(REMATCH_REQUIRED);
+      const matchFor = await this.chosenMatch(
+        guardProvider(db, job.config, provider),
+        { ...change.match, kind: change.match.kind },
+        job.config.language ?? settings.language,
+        job.config.order,
+      );
       const parsed = item.parsedJson as Parsed;
       const match = matchFor(item);
       const best = match.best!;
       values.matchJson = match;
+      values.overrideTarget = null;
+      values.approved = false;
       const pattern = overridePattern(parsed);
       if (change.remember && pattern) {
-        saveOverride(db, { pattern, provider: best.provider, externalId: best.id, title: titleOf(best), seasonOffset: 0 });
+        remember = { pattern, provider: best.provider, externalId: best.id, title: titleOf(best), seasonOffset: 0 };
       }
     }
     Object.assign(values, await this.itemChanges(item, job, change));
+    if (values.matchJson?.review) values.approved = false;
     this.assertUnchanged(item);
+    const changed = { ...item, ...values };
+    assertSources(job.config, this.settings(), [changed]);
+    if (values.matchJson || change.targetPath !== undefined) {
+      assertRequiredIds(job.config, [changed]);
+      // Only a successful preview can make the new choice executable.
+      values.targetPath = null;
+      values.state = "needs_review";
+    }
+    if (remember) saveOverride(db, remember);
     updateItem(db, itemId, values);
     await this.computePreview(item.jobId);
     return getItem(db, itemId)!;
@@ -894,14 +948,19 @@ export class JobService {
   ) {
     const best = await provider.details(chosen.kind, chosen.id, { language });
     const list = best.kind === "series" ? await provider.episodes(best.id, { language, order }) : [];
-    return (item: JobItem): StoredMatch => ({
-      best,
-      episodes: best.kind === "series" ? resolveEpisodes(entryParsed(best, item.parsedJson as Parsed), list) : [],
-      alternatives: (item.matchJson as StoredMatch | null)?.alternatives ?? [],
-      confidence: 1,
-      reasons: [CHOSEN],
-      overridden: true,
-    });
+    return (item: JobItem): StoredMatch =>
+      applySeerrReview(
+        {
+          best,
+          episodes: best.kind === "series" ? resolveEpisodes(entryParsed(best, item.parsedJson as Parsed), list) : [],
+          alternatives: (item.matchJson as StoredMatch | null)?.alternatives ?? [],
+          confidence: 1,
+          reasons: [CHOSEN],
+          overridden: true,
+        },
+        item.parsedJson as Parsed,
+        list,
+      );
   }
 
   /** Inbox files by job, without the ones already renamed; throws when one of the jobs is busy. */
@@ -925,14 +984,27 @@ export class JobService {
   }
 
   /** One chosen match for several inbox files; they stay there with their new names until approved. */
-  async assign(itemIds: number[], chosen: { id: string; kind: "movie" | "series" | "album" }, remember?: boolean): Promise<void> {
+  async assign(
+    itemIds: number[],
+    chosen: { id: string; kind: "movie" | "series" | "album"; provider?: string },
+    remember?: boolean,
+  ): Promise<void> {
     const { db } = this.deps;
     const settings = this.settings();
     // Ignored meanwhile (another tab): that decision stays.
     const waiting = new Set(inboxItems(db, itemIds).map((e) => e.item.id));
-    for (const [job, all] of this.byIdleJob(itemIds)) {
-      const items = all.filter((i) => waiting.has(i.id) && !i.excluded && !isNote(i));
-      if (!items.length) continue;
+    const batches = [...this.byIdleJob(itemIds)]
+      .map(([job, all]) => ({ job, items: all.filter((i) => waiting.has(i.id) && !i.excluded && !isNote(i)) }))
+      .filter(({ items }) => items.length);
+    if (chosen.kind !== "album") {
+      const sources = new Set<string>(chosen.provider ? [chosen.provider] : []);
+      for (const { job, items } of batches) {
+        assertSources(job.config, settings, items);
+        sources.add(resolveEffectiveSources(settings, { series: job.config.provider })[chosen.kind]);
+      }
+      if (sources.size > 1) throw new JobError(REMATCH_REQUIRED);
+    }
+    for (const { job, items } of batches) {
       // Right after its own change: while the next folder waits for the source, these may be approved and renamed.
       const parkAgain = (changed: JobItem[]) => {
         const still = inboxItems(
@@ -963,15 +1035,25 @@ export class JobService {
           parkAgain(files);
         }
       } else {
-        const matchFor = await this.chosenMatch(provider, { id: chosen.id, kind: chosen.kind }, settings.language, job.config.order);
+        assertSources(job.config, this.settings(), items);
+        const matchFor = await this.chosenMatch(
+          guardProvider(db, job.config, provider),
+          { id: chosen.id, kind: chosen.kind },
+          job.config.language ?? settings.language,
+          job.config.order,
+        );
+        assertSources(job.config, this.settings(), items);
         for (const item of items) this.assertUnchanged(item);
-        db.transaction(() => {
-          for (const item of items) updateItem(db, item.id, { matchJson: matchFor(item), overrideTarget: null });
-        });
+        const changed = items.map((item) => ({ ...item, matchJson: matchFor(item), overrideTarget: null }));
+        assertRequiredIds(job.config, changed);
         const pattern = overridePattern(items[0]!.parsedJson as Parsed);
-        const best = matchFor(items[0]!).best!;
-        if (remember && pattern)
-          saveOverride(db, { pattern, provider: best.provider, externalId: best.id, title: titleOf(best), seasonOffset: 0 });
+        const best = changed[0]!.matchJson.best!;
+        db.transaction(() => {
+          for (const { id, matchJson } of changed)
+            updateItem(db, id, { matchJson, overrideTarget: null, approved: false, state: "needs_review", targetPath: null });
+          if (remember && pattern)
+            saveOverride(db, { pattern, provider: best.provider, externalId: best.id, title: titleOf(best), seasonOffset: 0 });
+        });
         await this.computePreview(job.id);
         parkAgain(items);
       }
@@ -986,6 +1068,8 @@ export class JobService {
     const chosen = [...this.byIdleJob(itemIds)]
       .map(([job, all]) => ({ job, items: all.filter((i) => (ignored ? waiting.has(i.id) : i.excluded && !waiting.has(i.id))) }))
       .filter(({ items }) => items.length);
+    const settings = this.settings();
+    for (const { job } of chosen) assertSources(job.config, settings, allItems(db, job.id));
     // All jobs at once, before the first preview: until its turn came, a later job could start and move the files.
     db.transaction(() => {
       for (const item of chosen.flatMap((c) => c.items)) {
@@ -1073,12 +1157,13 @@ export class JobService {
   }
 
   /** Approves several files at once; each job's preview is recomputed once. Files of a busy job go into `busy`, if given. */
-  async approve(itemIds: number[], busy?: number[]): Promise<Map<number, number[]>> {
+  async approve(itemIds: number[], busy?: number[], explicit = true): Promise<Map<number, number[]>> {
     const { db } = this.deps;
     const byJob = new Map<number, number[]>();
     for (const id of itemIds) {
       const item = getItem(db, id);
       if (!item || item.state === "done") continue;
+      if (!explicit && item.matchJson?.review) continue;
       byJob.set(item.jobId, [...(byJob.get(item.jobId) ?? []), id]);
     }
     const ready = new Map<number, number[]>();
@@ -1089,6 +1174,7 @@ export class JobService {
         continue;
       }
       this.assertIdle(job);
+      assertSources(job.config, this.settings(), allItems(db, jobId));
       db.transaction(() => {
         for (const id of ids) updateItem(db, id, { approved: true });
       });
@@ -1112,6 +1198,7 @@ export class JobService {
     const job = getJob(db, jobId);
     if (!job) throw new JobError(JOB_NOT_FOUND);
     this.assertIdle(job);
+    assertSources(job.config, this.settings(), allItems(db, jobId));
     if (startsOver(this.deps, job)) throw new JobError(JOB_WAITS);
     // What a restart interrupted runs along: after this run nobody would think of it any more
     const itemIds = options.itemIds && [...new Set([...options.itemIds, ...openRun(this.deps, job)])];
@@ -1188,7 +1275,14 @@ export class JobService {
     for (const [index, item] of items.entries()) {
       if (signal.aborted) break;
       const name = path.basename(item.sourcePath);
-      const note = (step: OperationStep) => setStep(db, { ...step, jobId, itemId: item.id });
+      const validate = () => this.assertItemExecutable(item, job);
+      const onRetainedDirs =
+        item.matchJson?.best?.provider === "seerr" ? (dirs: string[]) => this.reportRetainedDirs(item.id, dirs) : undefined;
+      validate();
+      const note = (step: OperationStep) => {
+        validate();
+        setStep(db, { ...step, jobId, itemId: item.id });
+      };
       if (action !== "test") reportBytes(name, bytesBefore, true);
       try {
         // Reported twice (hook and watch folder): another job has already moved it.
@@ -1243,9 +1337,12 @@ export class JobService {
                 along: (old) => fetchedFor(db, old),
                 abort: signal,
                 onStep: note,
+                beforeWrite: validate,
+                onRetainedDirs,
                 onBytes: (done) => reportBytes(name, bytesBefore + done),
               },
             );
+        if (result.status === "failed" && result.error === REMATCH_REQUIRED) throw new JobError(REMATCH_REQUIRED);
         // Cancelled inside the copy: the file is where it was, so the item stays ready.
         if (result.status === "failed" && signal.aborted) break;
         if (result.status === "done") {
@@ -1259,6 +1356,7 @@ export class JobService {
           let stopped = false;
           for (const c of item.companions) {
             if (!c.to || before.some((o) => o.fromPath === c.from)) continue;
+            validate();
             const to = await resolveInRoots(c.to, allowedRoots(settings));
             // "Teil 2.mkv" next to "Teil 1.avi": the names of the videos are free, those of the subtitles are not
             const ofOther = companionConflict === "overwrite" && !seen ? isOfOtherPart(db, to, item.parsedJson) : undefined;
@@ -1272,8 +1370,16 @@ export class JobService {
                 ? { status: "failed", error: unpack.message }
                 : await executeOperation(
                     { from: c.from, to, action },
-                    { unpack, conflict: companionConflict, onStep: note, abort: packed ? signal : undefined },
+                    {
+                      unpack,
+                      conflict: companionConflict,
+                      onStep: note,
+                      beforeWrite: validate,
+                      onRetainedDirs,
+                      abort: packed ? signal : undefined,
+                    },
                   );
+            if (cr.status === "failed" && cr.error === REMATCH_REQUIRED) throw new JobError(REMATCH_REQUIRED);
             // As after a crash there: the item stays ready, and the next run fetches only what is left
             if (packed && cr.status === "failed" && signal.aborted) {
               stopped = true;
@@ -1290,7 +1396,7 @@ export class JobService {
             state: "done",
             targetPath: result.record.to,
             error: companionErrors.join("; ") || null,
-            ...(result.note ? { reasons: [...item.reasons, result.note] } : {}),
+            ...(result.note ? { reasons: [...(getItem(db, item.id)?.reasons ?? item.reasons), result.note] } : {}),
           });
           removeFromInbox(db, item.id);
           summary.done++;
@@ -1313,6 +1419,10 @@ export class JobService {
           summary.failed++;
         }
       } catch (e) {
+        if ((e as Error).message === REMATCH_REQUIRED) {
+          setStep(db, undefined);
+          throw e;
+        }
         updateItem(db, item.id, { state: "failed", error: (e as Error).message });
         summary.failed++;
       }
@@ -1442,15 +1552,19 @@ export class JobService {
           }
         }
       };
+      const retain = op.createdDirs.length > 0 && op.jobItemId !== null && getItem(db, op.jobItemId)?.matchJson?.best?.provider === "seerr";
+      const record = toRecord(op);
+      if (retain) record.createdDirs = [];
       // A download that is gone counts as undone, but this one is only somewhere else
       const result =
         op.action === "download" && (await this.isElsewhere(op))
           ? { status: "failed" as const, reason: msg("fileops_undo_laterFirst") }
-          : await undoOperation(toRecord(op), compare, whenBack);
+          : await undoOperation(record, compare, whenBack);
       if (result.status === "undone") {
         undone.push(op.id);
         // At once: the next file may take minutes, and the watch folder already sees this one.
         markUndone(db, [op.id]);
+        if (retain && op.jobItemId) this.reportRetainedDirs(op.jobItemId, op.createdDirs);
       } else failed.push({ id: op.id, reason: result.reason });
     };
     for (const op of ops) if (!withVideo.has(op.id)) await undoOne(op);

@@ -1,23 +1,52 @@
 # Metadata sources
 
-Names come from a database, never from guesses. namarr knows five of them, four for video and one for music:
+Choose a source for movies, series or music:
 
 | Source | For | Access | Notes |
 |---|---|---|---|
 | **TMDB** | movies and series | your own API key (themoviedb.org → Settings → API; v3 key or v4 token) | good localized titles; DVD and absolute order through episode groups |
 | **TheTVDB** | movies and series | API key (thetvdb.com → dashboard → API keys), with a user-supported key also your subscriber PIN | counts episodes like Sonarr and Jellyfin; aired, DVD and absolute order |
 | **TVmaze** | series only | none | free; titles mostly in English or the original language |
+| **[Seerr](#seerr)** | movies and series | URL and API key of your Seerr server | localized titles and episodes in aired order |
 | **MusicBrainz** | albums and tracks | none | free; at most one request per second, answers are cached; see [Music](#music) |
 | **AniDB** | anime | a registered client (anidb.net → settings → register a client, HTTP API) | absolute numbers and specials; every season is an entry of its own |
 
 ## Choosing a source
 
 Under *Settings* you choose where **series** and where **movies** come from. TVmaze and AniDB have
-no movies, so movies come from TMDB or TheTVDB. A source without its key is marked right there.
+no movies, so movies come from TMDB, TheTVDB or Seerr. A source without its key is marked right there.
 
 A **watch folder** can pick its own series source, for example AniDB for an anime folder, and the
 **workbench** can switch it per job. The download client hook uses the source of the watch folder
 it names.
+
+## Seerr
+
+[Set up Seerr](installation.md#seerr-optional) and test the connection before choosing it in *Settings → Metadata*.
+You can keep your current movie source and try Seerr for one series folder first. Use **aired** episode order.
+For a first run, leave the folder on *Always review* and check the proposed name and destination in the preview.
+namarr only reads the catalogue. It never requests media, approves downloads or changes availability in Seerr.
+
+- **Titles:** namarr asks for the job's title language. For missing translations it tries the original language
+  when known, then English. Changing the interface language leaves the title language alone.
+- **IDs:** `Dune (2021) {tmdb-438631}` identifies a movie directly. For a TVDB or IMDb ID, namarr checks the
+  returned details against the supplied IDs. A number in another catalogue can refer to a different title.
+  When switching to or from Seerr, create a fresh preview for affected jobs. The picker uses the job's source.
+- **Formats:** if a required `{imdb}`, `{tvdb}` or `{tmdb}` is unavailable, the preview stops. Choose a
+  different match or make the whole ID block optional, e.g. `{n}{?imdb} [imdbid-{imdb}]{/}`.
+- **Review:** a missing part of a double episode, an ambiguous date or a placeholder title can leave a
+  high-confidence match in the inbox. Check every requested episode. Choose a complete match, or review the
+  proposed path and approve it explicitly. Bulk approval by confidence skips these files.
+- **Posters:** the browser asks namarr for a poster. namarr uses Seerr's image proxy. Only when Seerr
+  explicitly reports image caching disabled does namarr try `https://image.tmdb.org/t/p/w185/` directly.
+  Neither image request carries the Seerr key. An unavailable image leaves a tile with initials.
+
+If a required lookup fails, check the [connection test](installation.md#seerr-optional) and create a fresh
+preview once the source answers again. namarr does not substitute a different metadata provider.
+
+**Undo and cleanup:** for Seerr matches, namarr leaves newly created destination folders in place on rollback
+or undo. Another process may have replaced a folder at the same path. Check the paths reported in the job
+or server log and remove only empty folders you recognize. File operations remain in the usual history.
 
 ## Releases in another language
 
@@ -144,7 +173,7 @@ is taken for the title.
 For `{collection}`, `{genre}`, `{genres}`, `{director}`, `{certification}` and `{network}` in a
 [format](workbench.md#template-language):
 
-| | TMDB | TheTVDB | TVmaze, AniDB |
+| | TMDB | TheTVDB | TVmaze, AniDB, Seerr |
 |---|---|---|---|
 | collection | movies, in the title language | movies: the official list, in the title language if it is translated there | – |
 | genre, genres | in the title language | in English | – |
@@ -160,6 +189,7 @@ there it stays empty.
 
 The workbench offers **aired**, **DVD** and **absolute** order. TMDB maps DVD and absolute order
 through its episode groups, TheTVDB through its season types. TVmaze and AniDB have only one order.
+For Seerr, select **aired** before matching again.
 
 ## Music
 

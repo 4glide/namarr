@@ -130,7 +130,11 @@ describe("Eingang: gesammelt zuordnen", () => {
     const group = inboxGroups(db, 0.8).groups.find((g) => !g.matched)!;
     expect(group.itemIds).toHaveLength(3);
     const [found] = await new DemoProvider().searchSeries("Severance");
-    await commands.assignInbox(rt(), { itemIds: group.itemIds, match: { id: found!.id, kind: "series" }, remember: true });
+    await commands.assignInbox(rt(), {
+      itemIds: group.itemIds,
+      match: { id: found!.id, kind: "series", provider: found!.provider },
+      remember: true,
+    });
     const { groups } = inboxGroups(db, 0.8);
     expect(groups).toHaveLength(1);
     expect(groups[0]).toMatchObject({ title: "Severance", season: 2, matched: true });

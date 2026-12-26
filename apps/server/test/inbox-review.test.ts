@@ -113,7 +113,10 @@ describe("Eingang: zuordnen", () => {
     await commands.ignoreInbox(rt(), { itemIds: [first!.id] });
     const [found] = await new DemoProvider().searchSeries("Severance");
     // A second tab still shows both files
-    await commands.assignInbox(rt(), { itemIds: [first!.id, second!.id], match: { id: found!.id, kind: "series" } });
+    await commands.assignInbox(rt(), {
+      itemIds: [first!.id, second!.id],
+      match: { id: found!.id, kind: "series", provider: found!.provider },
+    });
     expect(listInbox(db).map((e) => e.item.id)).toEqual([second!.id]);
   });
 
@@ -141,7 +144,7 @@ describe("Eingang: zuordnen", () => {
     const run = commands
       .assignInbox(rt(), {
         itemIds: items.map((i) => i.id),
-        match: { id: "5f3a6d0c-1b52-4e0f-9a4e-0d6e8f4b1c01", kind: "album" },
+        match: { id: "5f3a6d0c-1b52-4e0f-9a4e-0d6e8f4b1c01", kind: "album", provider: "musicbrainz" },
       })
       .catch(() => {});
     const waitedTwice = await Promise.race([asked.passed.then(() => true), run.then(() => false)]);

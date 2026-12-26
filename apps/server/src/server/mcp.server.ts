@@ -51,8 +51,9 @@ import type { Runtime } from "./runtime.server.ts";
  * `NAMARR_MCP=readonly` leaves out the tools that touch files (execute, approve, undo).
  */
 
-const INSTRUCTIONS = `namarr renames movies, series and anime (matched against TMDB, TheTVDB, TVmaze, AniDB) and other files by rules.
+const INSTRUCTIONS = `namarr renames movies, series and anime (matched against TMDB, TheTVDB, TVmaze, AniDB or the server-configured Seerr) and other files by rules.
 Workflow: get_overview (folders, libraries, formats) → browse_folder → create_job (always a preview in test mode, nothing moves) → list_job_items (old → new, confidence, reasons, conflicts) → fix doubtful files with search_metadata + update_item → execute_job with action move, copy or rename. Every executed operation can be undone with undo.
+For a job-bound video search, search_metadata uses that job's saved source and language. Seerr results stay in Seerr: a missing required lookup or a source change requires a fresh rematch and never falls back to another provider. Incomplete Seerr episode matches remain held for explicit review even with approve: true.
 Watch folders and the download hook put uncertain matches into the inbox: list_inbox, then approve_inbox.
 Ask the user before execute_job, approve_inbox or undo unless they told you to go ahead.`;
 

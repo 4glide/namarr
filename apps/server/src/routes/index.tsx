@@ -372,7 +372,7 @@ function Dashboard() {
         item={assigning?.item ?? null}
         onClose={() => setAssigning(null)}
         onPick={async (c, remember) => {
-          await assignInbox({ data: { itemIds: [assigning!.item.id], match: { id: c.id, kind: c.kind }, remember } });
+          await assignInbox({ data: { itemIds: [assigning!.item.id], match: { id: c.id, kind: c.kind, provider: c.provider }, remember } });
           refresh();
         }}
       />

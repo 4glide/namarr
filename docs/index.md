@@ -2,7 +2,7 @@
 title: The self-hosted renamer for movies, series and anime
 description: >-
   namarr renames movies, series, anime and music on your own server: FileBot-style matching against
-  TMDB, TheTVDB, TVmaze, AniDB and MusicBrainz, ReNamer-style rules for everything else. Every change
+  TMDB, TheTVDB, TVmaze, AniDB, Seerr and MusicBrainz, ReNamer-style rules for everything else. Every change
   starts as a preview and can be undone.
 hide:
   - navigation
@@ -40,7 +40,7 @@ and every change can be undone.</p>
 
 ## From release name to library name
 
-`Severance.S02E01.German.DL.1080p.WEB.h264-GRP.mkv` looked up in TMDB, TheTVDB, TVmaze or AniDB,
+`Severance.S02E01.German.DL.1080p.WEB.h264-GRP.mkv` looked up in TMDB, TheTVDB, TVmaze, AniDB or Seerr,
 with the match and its confidence. IDs in folder names (`{tmdb-1399}`, `[tvdbid-72073]`) are read
 directly, ffprobe fills in resolution and codec where the name has none. New jobs start in test mode
 and only show old → new, as in the workbench above; pick another match if one is wrong.
@@ -138,7 +138,7 @@ One container for amd64 and arm64, with SQLite and ffprobe inside, or an AppImag
 <div markdown>
 **Every source**
 
-TMDB, TheTVDB, TVmaze, AniDB and MusicBrainz; series and movies from different ones.
+TMDB, TheTVDB, TVmaze, AniDB, [Seerr](metadata.md#seerr) and MusicBrainz; series and movies from different ones.
 </div>
 <div markdown>
 **For agents too**

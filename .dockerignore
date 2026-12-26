@@ -4,6 +4,11 @@
 **/test-results
 **/playwright-report
 config
+openspec
+**/.seerr-token*
+**/seer.token
+**/seerr.token
+**/seerr-api-key
 *.sqlite*
 .git
 docker

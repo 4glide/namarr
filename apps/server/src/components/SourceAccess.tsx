@@ -49,6 +49,8 @@ export function SourceAccess({ source, access, stored, onChange }: Props) {
     tvdb: Boolean(access.tvdbApiKey) || stored.hasTvdbKey,
     tvmaze: true,
     anidb: Boolean(access.anidbClient),
+    // Seerr has a dedicated server-owned control panel rather than SourceAccess.
+    seerr: false,
   }[source];
 
   return (

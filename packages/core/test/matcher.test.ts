@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
+import { buildValues } from "../src/formatter/index.ts";
 import { msg } from "../src/i18n.ts";
 import {
+  applySeerrReview,
   classify,
   DOUBLE_EPISODE,
   FOLDER_SHARED,
@@ -13,6 +15,7 @@ import {
   NO_MATCH,
   normalizeTitle,
   overridePattern,
+  ProviderIdentityError,
   rank,
   resolveEpisodes,
   scoreCandidate,
@@ -752,5 +755,312 @@ describe("Details nachladen", () => {
     const files = [match("1")];
     await loadDetails(files, { ...source(async () => match("1").best!), name: "tvdb" } as MetadataProvider, { full: true });
     expect(files[0]!.detailsFailed).toBe("noAnswer");
+  });
+});
+
+describe("Prüfpflicht bei Seerr", () => {
+  const candidate: MediaCandidate = { provider: "seerr", id: "42", kind: "series", title: "Severance", year: 2022 };
+  const providerFor = (episodes: EpisodeInfo[], details?: MetadataProvider["details"]): MetadataProvider => ({
+    name: "seerr",
+    searchMovie: vi.fn(async () => []),
+    searchSeries: vi.fn(async () => [candidate]),
+    episodes: vi.fn(async () => episodes),
+    details: details ?? vi.fn(async () => ({ ...candidate, ids: { tmdb: "42" } })),
+  });
+  const resultFor = (_parsed: ReturnType<typeof parse>, episodes: EpisodeInfo[]): MatchResult => ({
+    best: candidate,
+    episodes: episodes.slice(0, 1),
+    alternatives: [],
+    confidence: 1,
+    reasons: [],
+  });
+
+  it("hält eine unvollständige Doppelfolge auch bei einer gelernten Entscheidung", async () => {
+    const input = { key: "x", parsed: parse("Severance.S02E01E02.mkv") };
+    const result = (
+      await matchAll([input], providerFor([{ season: 2, episode: 1, title: "One" }]), {
+        overrides: [{ pattern: "Severance", provider: "seerr", externalId: "42" }],
+      })
+    ).get("x")!;
+    expect(result.overridden).toBe(true);
+    expect(result.review).toBe(true);
+    expect(result.episodes).toHaveLength(1);
+    expect(result.reasons.map((reason) => text(reason, "en"))).toContain("Episode not found at the provider");
+  });
+
+  it("lässt eine vollständige Folge ohne weitere Prüfung zu", async () => {
+    const input = { key: "x", parsed: parse("Severance.S02E01.mkv") };
+    const result = (await matchAll([input], providerFor([{ season: 2, episode: 1, title: "One" }]))).get("x")!;
+    expect(result.review).toBe(false);
+  });
+
+  it("verbirgt keine doppelten Seerr-Episodenidentitäten vor der Prüfung", async () => {
+    const input = { key: "x", parsed: parse("Severance.S02E01.mkv") };
+    const result = (
+      await matchAll(
+        [input],
+        providerFor([
+          { season: 2, episode: 1, title: "One" },
+          { season: 2, episode: 1, title: undefined },
+        ]),
+      )
+    ).get("x")!;
+    expect(result.review).toBe(true);
+    expect(result.reasons.map((reason) => text(reason, "en"))).toContain("Episode not found at the provider");
+  });
+
+  it("markiert mehrdeutige Daten und geschätzte absolute Nummern", () => {
+    const dated = [
+      { season: 1, episode: 1, airDate: "2026-09-28", title: "One" },
+      { season: 1, episode: 2, airDate: "2026-09-28", title: "Two" },
+    ];
+    const dateMatch = applySeerrReview(resultFor(parse("Severance.2026.09.28.mkv"), dated), parse("Severance.2026.09.28.mkv"), dated);
+    expect(dateMatch.review).toBe(true);
+    expect(dateMatch.reasons.map((reason) => text(reason, "en"))).toContain("The date matches multiple or no Seerr episodes");
+
+    const estimated = [
+      { season: 1, episode: 1, title: "One" },
+      { season: 1, episode: 2, title: "Two" },
+    ];
+    const absoluteMatch = applySeerrReview(
+      resultFor(parse("[SubsPlease] Severance - 2 (1080p).mkv"), estimated),
+      parse("[SubsPlease] Severance - 2 (1080p).mkv"),
+      estimated,
+    );
+    expect(absoluteMatch.review).toBe(true);
+    expect(absoluteMatch.reasons.map((reason) => text(reason, "en"))).toContain("Absolute number, season estimated");
+  });
+
+  it("akzeptiert eine eindeutige absolute Provider-Nummer", () => {
+    const parsed = parse("[SubsPlease] Severance - 2 (1080p).mkv");
+    const episodes = [
+      { season: 1, episode: 1, absolute: 1, title: "One" },
+      { season: 1, episode: 2, absolute: 2, title: "Two" },
+    ];
+    const match = { ...resultFor(parsed, episodes), episodes: [episodes[1]!] };
+    expect(applySeerrReview(match, parsed, episodes).review).toBe(false);
+  });
+
+  it("meldet Fehler bei Pflichtabfragen und toleriert fehlende Zusatzdaten", async () => {
+    const failure = new Error("seerr down");
+    const failing = providerFor([], async () => {
+      throw failure;
+    });
+    const match = resultFor(parse("Severance.S02E01.mkv"), []);
+    await expect(loadDetails([match], failing, { required: () => true })).rejects.toBe(failure);
+    const optional = resultFor(parse("Severance.S02E01.mkv"), []);
+    await expect(loadDetails([optional], failing)).resolves.toHaveLength(1);
+    expect(optional.detailsFailed).toBe("noAnswer");
+    expect(optional.best?.ids).toBeUndefined();
+  });
+
+  it("meldet auch bei optionalen Zusatzdaten eine abweichende Quelle", async () => {
+    const match = resultFor(parse("Severance.S02E01.mkv"), []);
+    match.best = { ...candidate, ids: undefined };
+    const details = vi.fn(async () => ({ ...candidate, provider: "tmdb", ids: { tmdb: "42" } }));
+    const provider: MetadataProvider = { ...providerFor([]), details };
+    await expect(loadDetails([match], provider)).rejects.toBeInstanceOf(ProviderIdentityError);
+    expect(details).toHaveBeenCalledTimes(1);
+  });
+
+  it("bindet eine gespeicherte Seerr-Entscheidung nicht an TMDB mit gleicher ID", async () => {
+    const input = { key: "x", parsed: parse("Severance.S02E01.mkv") };
+    const seerr = providerFor([{ season: 2, episode: 1, title: "One" }]);
+    const { ids: _ids, ...identity } = candidate;
+    const tmdbCandidate: MediaCandidate = { ...identity, provider: "tmdb", id: "42" };
+    const tmdb: MetadataProvider = {
+      ...providerFor([{ season: 2, episode: 1, title: "One" }]),
+      name: "tmdb",
+      searchSeries: vi.fn(async () => [tmdbCandidate]),
+      details: vi.fn(async () => ({ ...tmdbCandidate, ids: { tmdb: "42" } })),
+    };
+    const result = (
+      await matchAll([input], tmdb, {
+        overrides: [{ pattern: "Severance", provider: "seerr", externalId: "42" }],
+      })
+    ).get("x")!;
+    expect(result.best?.provider).toBe("tmdb");
+    expect(seerr.details).not.toHaveBeenCalled();
+    expect(tmdb.searchSeries).toHaveBeenCalledTimes(1);
+  });
+
+  it("verwendet auch bei aufgeteilter Quellenauswahl keine veraltete Trefferkennung", async () => {
+    const details = vi.fn(async () => {
+      throw new Error("must not be called");
+    });
+    const provider: MetadataProvider = {
+      ...providerFor([]),
+      name: "tmdb+seerr",
+      nameFor: (kind: "movie" | "series") => (kind === "series" ? "seerr" : "tmdb"),
+      details,
+    };
+    const match = resultFor(parse("Severance.S02E01.mkv"), []);
+    match.best = { ...candidate, provider: "tmdb", ids: undefined };
+    await expect(loadDetails([match], provider, { required: () => true })).rejects.toThrow("Provider identity changed");
+    expect(details).not.toHaveBeenCalled();
+  });
+
+  it("teilt gleiche numerische IDs nicht zwischen Anbietern", async () => {
+    const make = (source: string): MatchResult => {
+      const { ids: _ids, ...identity } = candidate;
+      return {
+        ...resultFor(parse("Severance.S02E01.mkv"), []),
+        best: { ...identity, provider: source, id: "42" },
+      };
+    };
+    const seerr = make("seerr");
+    const tmdb = make("tmdb");
+    const details = vi
+      .fn<MetadataProvider["details"]>()
+      .mockImplementationOnce(async () => ({ ...candidate, provider: "seerr", ids: { imdb: "tt-seerr" } }))
+      .mockImplementationOnce(async () => ({ ...candidate, provider: "tmdb", ids: { tmdb: "tmdb-42" } }));
+    const provider: MetadataProvider = {
+      name: "seerr",
+      searchMovie: vi.fn(async () => []),
+      searchSeries: vi.fn(async () => []),
+      episodes: vi.fn(async () => []),
+      details,
+    };
+    await expect(loadDetails([seerr, tmdb], provider)).rejects.toBeInstanceOf(ProviderIdentityError);
+    expect(details).not.toHaveBeenCalled();
+    await loadDetails([seerr], provider);
+    await loadDetails([tmdb], { ...provider, name: "tmdb" });
+    expect(details).toHaveBeenCalledTimes(2);
+    expect(seerr.best?.ids).toEqual({ imdb: "tt-seerr" });
+    expect(tmdb.best?.ids).toEqual({ tmdb: "tmdb-42" });
+  });
+});
+
+describe("Gemeinsame ID-Abfrage", () => {
+  it("ergänzt beide Treffer mit einer Detailabfrage und übernimmt die gelieferten IDs", async () => {
+    const candidate: MediaCandidate = { provider: "tmdb", id: "42", kind: "series", title: "Severance", year: 2022 };
+    const details = vi.fn(async () => ({ ...candidate, ids: { tmdb: "42", imdb: "tt-returned" } }));
+    const provider: MetadataProvider = {
+      name: "tmdb",
+      searchMovie: vi.fn(async () => []),
+      searchSeries: vi.fn(async () => []),
+      episodes: vi.fn(async () => []),
+      details,
+    };
+    const make = (): MatchResult => ({ best: { ...candidate }, episodes: [], alternatives: [], confidence: 1, reasons: [] });
+    const matches = [make(), make()];
+    await loadDetails(matches, provider);
+    expect(details).toHaveBeenCalledTimes(1);
+    expect(matches.every((match) => match.best?.ids?.imdb === "tt-returned")).toBe(true);
+    const original = "Severance.S02E01 [imdbid-tt-parsed].mkv";
+    const values = buildValues({ parsed: parse(original), match: matches[0]!.best!, original });
+    expect(values.imdb).toBe("tt-returned");
+  });
+});
+
+describe("Zuordnung von Filmen und Serien", () => {
+  it("bevorzugt die gespeicherte Filmzuordnung gegenüber der erkannten ID", async () => {
+    const dune: MediaCandidate = { provider: "tmdb", id: "438631", kind: "movie", title: "Dune", year: 2021 };
+    const details = vi.fn(async () => dune);
+    const findById = vi.fn(async () => undefined);
+    const searchMovie = vi.fn(async () => []);
+    const provider: MetadataProvider = {
+      name: "tmdb",
+      searchMovie,
+      searchSeries: vi.fn(async () => []),
+      episodes: vi.fn(async () => []),
+      details,
+      findById,
+    };
+    const input = { key: "x", parsed: parse("Dune (2021) {tmdb-438631}.mkv") };
+    const result = (await matchAll([input], provider, { overrides: [{ pattern: "Dune", provider: "tmdb", externalId: "438631" }] })).get(
+      "x",
+    )!;
+    expect(result.best?.id).toBe("438631");
+    expect(result.confidence).toBe(1);
+    expect(details).toHaveBeenCalledTimes(1);
+    expect(findById).not.toHaveBeenCalled();
+    expect(searchMovie).not.toHaveBeenCalled();
+  });
+
+  it("überspringt die Titelsuche bei einer Film-ID im Ordnernamen", async () => {
+    const candidate: MediaCandidate = { provider: "tmdb", id: "438631", kind: "movie", title: "Dune", year: 2021 };
+    const findById = vi.fn(async () => candidate);
+    const searchMovie = vi.fn(async () => []);
+    const provider: MetadataProvider = {
+      name: "tmdb",
+      searchMovie,
+      searchSeries: vi.fn(async () => []),
+      episodes: vi.fn(async () => []),
+      details: vi.fn(async () => candidate),
+      findById,
+    };
+    const result = (await matchAll([{ key: "a", parsed: parse("/movies/Dune (2021) {tmdb-438631}/Dune.2021.mkv") }], provider)).get("a")!;
+    expect(result.best).toEqual(candidate);
+    expect(result.confidence).toBe(1);
+    expect(findById).toHaveBeenCalledTimes(1);
+    expect(searchMovie).not.toHaveBeenCalled();
+  });
+
+  it("vergleicht bei unbekannter Film-ID Titel und Jahr", async () => {
+    const candidate: MediaCandidate = { provider: "tmdb", id: "438631", kind: "movie", title: "Dune", year: 2021 };
+    const findById = vi.fn(async () => undefined);
+    const searchMovie = vi.fn(async (..._args: Parameters<MetadataProvider["searchMovie"]>) => [candidate]);
+    const provider: MetadataProvider = {
+      name: "tmdb",
+      searchMovie,
+      searchSeries: vi.fn(async () => []),
+      episodes: vi.fn(async () => []),
+      details: vi.fn(async () => candidate),
+      findById,
+    };
+    const result = (await matchAll([{ key: "a", parsed: parse("/movies/Dune (2021) {tmdb-999}/Dune.2021.mkv") }], provider)).get("a")!;
+    expect(result.best).toEqual(candidate);
+    expect(findById).toHaveBeenCalledTimes(1);
+    expect(searchMovie).toHaveBeenCalledTimes(1);
+    const [query, options] = searchMovie.mock.calls[0]!;
+    expect(query).toContain("Dune");
+    expect(options).toMatchObject({ year: 2021 });
+  });
+
+  it("sucht bei einem Ausstrahlungsdatum in allen Staffeln", async () => {
+    const candidate: MediaCandidate = { provider: "tmdb", id: "42", kind: "series", title: "Talkshow", year: 2026 };
+    const episodes = vi.fn(async () => [{ season: 5, episode: 3, airDate: "2026-09-28", title: "Talk" }]);
+    const provider: MetadataProvider = {
+      name: "tmdb",
+      searchMovie: vi.fn(async () => []),
+      searchSeries: vi.fn(async () => [candidate]),
+      episodes,
+      details: vi.fn(async () => candidate),
+    };
+    const result = (await matchAll([{ key: "x", parsed: parse("Talkshow.2026.09.28.mkv") }], provider)).get("x")!;
+    expect(episodes).toHaveBeenCalledWith("42", expect.objectContaining({ season: undefined }));
+    expect(result.episodes).toHaveLength(1);
+    expect(result.episodes[0]).toMatchObject({ season: 5, episode: 3 });
+  });
+
+  it("beachtet bei Doppelfolgen den gespeicherten Staffelversatz", async () => {
+    const provider = new FakeProvider({ series: [severance], episodes: { "95396": severanceEpisodes } });
+    const input = { key: "x", parsed: parse("Whatever.S01E01E02.1080p.WEB-ABC.mkv") };
+    const result = (
+      await matchAll([input], provider, {
+        overrides: [{ pattern: "group:ABC", provider: "tmdb", externalId: "95396", seasonOffset: 1 }],
+      })
+    ).get("x")!;
+    expect(result.episodes.map((episode) => [episode.season, episode.episode])).toEqual([
+      [2, 1],
+      [2, 2],
+    ]);
+  });
+
+  it("wählt bei geschätzter absoluter Nummer die reguläre Folge und begrenzt die Sicherheit", async () => {
+    const provider = new FakeProvider({
+      series: [severance],
+      episodes: {
+        "95396": [
+          { season: 0, episode: 1, title: "Special" },
+          { season: 1, episode: 1, title: "First" },
+        ],
+      },
+    });
+    const input = { key: "x", parsed: parse("[SubsPlease] Severance - 1 (1080p).mkv") };
+    const result = (await matchAll([input], provider)).get("x")!;
+    expect(result.episodes[0]).toMatchObject({ season: 1, episode: 1 });
+    expect(result.confidence).toBeLessThanOrEqual(0.85);
   });
 });

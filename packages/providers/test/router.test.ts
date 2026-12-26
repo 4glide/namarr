@@ -1,5 +1,5 @@
-import { matchAll, parse } from "@namarr/core";
-import { describe, expect, it } from "vitest";
+import { type MetadataProvider, matchAll, parse } from "@namarr/core";
+import { describe, expect, it, vi } from "vitest";
 import { DemoProvider, RoutedProvider, TvmazeProvider } from "../src/index.ts";
 import { fakeFetch } from "./fake-fetch.ts";
 
@@ -31,5 +31,13 @@ describe("Filme und Serien aus verschiedenen Quellen", () => {
     });
     // The TMDB decision does not apply to the TVmaze series
     expect(results.get("e")!.overridden).toBe(false);
+  });
+
+  it("leitet Staffel null und die Anfrageoptionen an die Serienquelle weiter", async () => {
+    const episodes = vi.fn(async () => []);
+    const series = { name: "tvmaze", episodes } as unknown as MetadataProvider;
+    const routed = new RoutedProvider(new DemoProvider(), series);
+    await routed.episodes("17861", { season: 0, language: "de-DE", order: "aired" });
+    expect(episodes).toHaveBeenCalledWith("17861", { season: 0, language: "de-DE", order: "aired" });
   });
 });

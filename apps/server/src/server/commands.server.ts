@@ -3,7 +3,17 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { realpathOrName, resolveInRoots, VIDEO_EXTENSIONS } from "@namarr/core";
 import { msg } from "@namarr/core/i18n";
-import { allowedRoots, getItem, getJob, getSettings, inboxIdsFrom, listWatchFolders, resolveFormats, resolveTargets } from "@namarr/db";
+import {
+  allItems,
+  allowedRoots,
+  getItem,
+  getJob,
+  getSettings,
+  inboxIdsFrom,
+  listWatchFolders,
+  resolveFormats,
+  resolveTargets,
+} from "@namarr/db";
 import type { z } from "zod";
 import type {
   approveInboxInput,
@@ -17,6 +27,7 @@ import type {
 } from "~/lib/inputs";
 import { automaticConfig } from "./automation.server.ts";
 import { desktop } from "./desktop.server.ts";
+import { assertSources, REMATCH_REQUIRED, sourceNeedsRematch } from "./job-sources.server.ts";
 import { JOB_BUSY, JOB_WAITS, JobError, NO_PROVIDER } from "./jobs.server.ts";
 import { hiddenInBrowser } from "./paths.server.ts";
 import type { Runtime } from "./runtime.server.ts";
@@ -81,15 +92,46 @@ export function undo(rt: Runtime, data: z.infer<typeof undoInput>) {
 }
 
 export function searchMetadata(rt: Runtime, data: z.infer<typeof searchInput>) {
-  // The job's series source, so the picker offers what the job matches against.
+  // The job's source and effective title language, so the picker offers exactly what the job matches against.
   const job = data.jobId ? getJob(rt.db, data.jobId) : undefined;
-  const provider = rt.provider({ series: job?.config.provider, media: data.kind === "album" ? "music" : job?.config.media });
+  const settings = getSettings(rt.db);
+  const assertJobSource = (current = getSettings(rt.db)) => {
+    if (!job || data.kind === "album") return;
+    if (sourceNeedsRematch(job.config, current, data.kind)) throw new Error(REMATCH_REQUIRED);
+    // A legacy job can have a stored candidate even when its snapshot cannot establish the old
+    // source. Check those candidates too, before a job-bound picker request is allowed.
+    assertSources(job.config, current, allItems(rt.db, job.id));
+  };
+  assertJobSource(settings);
+  const provider = rt.provider({ series: job?.config.provider, media: data.kind === "album" ? "music" : job?.config.media }, settings);
   if (!provider) throw new Error(NO_PROVIDER);
   if (data.kind === "album") {
     if (!provider.music) throw new Error(msg("providers_musicOnly"));
     return provider.music.searchAlbum({ album: data.q, year: data.year });
   }
-  return data.kind === "movie" ? provider.searchMovie(data.q, { year: data.year }) : provider.searchSeries(data.q, { year: data.year });
+  const language = job?.config.language ?? settings.language;
+  const result =
+    data.kind === "movie"
+      ? provider.searchMovie(data.q, { year: data.year, language })
+      : provider.searchSeries(data.q, { year: data.year, language });
+  return Promise.resolve(result).then((candidates) => {
+    // A picker request can outlive a settings change. Never return a proposal from the old
+    // catalogue after the job's effective source has changed, nor a candidate whose own identity
+    // disagrees with the validated route (numeric IDs can collide across catalogues).
+    const current = getSettings(rt.db);
+    assertJobSource(current);
+    if (job) {
+      for (const candidate of candidates) {
+        if (candidate.kind !== data.kind) throw new Error(REMATCH_REQUIRED);
+        if (
+          (candidate.kind === "movie" || candidate.kind === "series") &&
+          sourceNeedsRematch(job.config, current, candidate.kind, candidate.provider)
+        )
+          throw new Error(REMATCH_REQUIRED);
+      }
+    }
+    return candidates;
+  });
 }
 
 export async function browseFolder(rt: Runtime, data: z.infer<typeof browseInput>) {
@@ -129,7 +171,8 @@ export async function approveInbox(rt: Runtime, data: z.infer<typeof approveInbo
   const asked = data.itemIds && new Set(data.itemIds);
   const chosen = inboxIdsFrom(rt.db, data.minConfidence ?? 0).filter((id) => !asked || asked.has(id));
   const busy: number[] = [];
-  const byJob = await rt.jobs.approve(chosen, busy);
+  const explicit = Boolean(data.itemIds) && data.minConfidence === undefined;
+  const byJob = await rt.jobs.approve(chosen, busy, explicit);
   let refused = busy.length ? new JobError(JOB_BUSY) : undefined;
   const run = async () => {
     for (const [jobId, itemIds] of byJob) {
@@ -166,6 +209,7 @@ export async function ignoreInbox(rt: Runtime, data: z.infer<typeof ignoreInboxI
 
 /** One match for several inbox files. They stay in the inbox, with the new name, until they are approved. */
 export async function assignInbox(rt: Runtime, data: z.infer<typeof assignInboxInput>) {
+  if (!data.match.provider) throw new JobError(REMATCH_REQUIRED);
   await rt.jobs.assign(data.itemIds, data.match, data.remember);
   return { ok: true };
 }

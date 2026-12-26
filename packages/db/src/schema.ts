@@ -18,9 +18,9 @@ const now = sql`(unixepoch() * 1000)`;
 const createdAt = () => integer("created_at", { mode: "timestamp_ms" }).notNull().default(now);
 
 /** Reusable rename setups. */
-/** Where series come from; movies come from TMDB or TheTVDB (TVmaze and AniDB have none). */
-export const SERIES_PROVIDERS = ["tmdb", "tvdb", "tvmaze", "anidb"] as const;
-export const MOVIE_PROVIDERS = ["tmdb", "tvdb"] as const;
+/** Where series and movies come from. Seerr is opt-in and serves both video kinds. */
+export const SERIES_PROVIDERS = ["tmdb", "tvdb", "tvmaze", "anidb", "seerr"] as const;
+export const MOVIE_PROVIDERS = ["tmdb", "tvdb", "seerr"] as const;
 export type SeriesProvider = (typeof SERIES_PROVIDERS)[number];
 export type MovieProvider = (typeof MOVIE_PROVIDERS)[number];
 
@@ -111,6 +111,8 @@ export type JobConfig = {
   order?: "aired" | "dvd" | "absolute";
   /** Series source; unset = the setting. */
   provider?: SeriesProvider;
+  /** Effective sources captured when this video job was created. Legacy jobs may omit it. */
+  sourceSnapshot?: { movie?: MovieProvider; series?: SeriesProvider };
   autoThreshold?: number;
   /** Watch folders set to "Immer prüfen": nothing runs without approval. */
   alwaysReview?: boolean;

@@ -387,6 +387,53 @@ describe("Vorschau (Workbench-Szenario aus dem Design)", () => {
     });
     expect(items.find((i) => i.source.endsWith(names[0]!))!.target).toBe("/m/Severance/S02E01.mkv");
   });
+
+  it("behält die Schwellenwerte ohne Prüfpflicht bei", async () => {
+    const [base] = await inputs();
+    const at = (confidence: number) =>
+      buildPreview([{ ...base!, match: { ...base!.match!, confidence, review: undefined } }], {
+        mode: "media",
+        autoThreshold: 0.9,
+      })[0]!;
+    expect(at(0.8).state).toBe("needs_review");
+    expect(at(0.9).state).toBe("ready");
+  });
+
+  it("prüft die Schwellenwerte für einen zugeordneten, noch nicht freigegebenen Film", async () => {
+    const [base] = await inputs();
+    const movie = { provider: "tmdb", id: "438631", kind: "movie" as const, title: "Dune", year: 2021 };
+    const input = {
+      ...base!,
+      file: { ...base!.file, path: "/tmp/Dune.2021.mkv" },
+      parsed: parse("Dune.2021.mkv"),
+      match: { best: movie, episodes: [], alternatives: [], confidence: 0.8, reasons: [] },
+    };
+    const at = (confidence: number) =>
+      buildPreview([{ ...input, match: { ...input.match, confidence, review: undefined } }], {
+        mode: "media",
+        autoThreshold: 0.9,
+      })[0]!;
+    expect(at(0.8).state).toBe("needs_review");
+    expect(at(0.9).state).toBe("ready");
+  });
+
+  it("verlangt bei Prüfpflicht trotz erreichtem Schwellenwert und gesetztem Ziel eine eigene Freigabe", async () => {
+    const [base] = await inputs();
+    const match = {
+      ...base!.match!,
+      best: { ...base!.match!.best!, provider: "seerr", id: "42" },
+      episodes: base!.match!.episodes.map((episode) => ({ ...episode, title: undefined })),
+      confidence: 1,
+      reasons: [],
+      review: true,
+    };
+    const input = { ...base!, match };
+    const config = { mode: "media" as const, autoThreshold: 0 };
+    expect(buildPreview([input], config)[0]!.state).toBe("needs_review");
+    expect(buildPreview([{ ...input, approved: true }], config)[0]!.state).toBe("ready");
+    expect(buildPreview([{ ...input, targetOverride: "Custom/Name.mkv" }], config)[0]!.state).toBe("needs_review");
+    expect(buildPreview([{ ...input, targetOverride: "Custom/Name.mkv", approved: true }], config)[0]!.state).toBe("ready");
+  });
 });
 
 describe("ffprobe", () => {
