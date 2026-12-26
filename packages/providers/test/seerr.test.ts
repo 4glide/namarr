@@ -1476,6 +1476,22 @@ describe("Seerr: Katalog und externe Kennungen", () => {
 });
 
 describe("Seerr: Sprache und Episoden", () => {
+  it("fragt Folgen mit dem Sprachcode ab und trennt deutsche und englische Titel im Cache", async () => {
+    const { provider, calls } = providerHarness((url) => {
+      const request = new URL(url);
+      if (request.pathname === "/api/v1/tv/42") return json(w3Tv({ originalLanguage: "en" }));
+      const season = w3Season();
+      season.episodes[0]!.name = request.searchParams.get("language") === "de" ? "Eröffnung" : "Openings";
+      return json(season);
+    });
+    const firstTitle = async (language: string) => (await settle(provider.episodes("42", { season: 1, language })))[0]?.title;
+    expect(await firstTitle("en-US")).toBe("Openings");
+    expect(await firstTitle("de-DE")).toBe("Eröffnung");
+    expect(await firstTitle("en-US")).toBe("Openings");
+    const seasons = calls.map(({ url }) => new URL(url)).filter((url) => url.pathname.includes("/season/"));
+    expect(seasons.map((url) => url.searchParams.get("language"))).toEqual(["en", "de"]);
+  });
+
   it("behält deutsche Film-, Serien- und Staffeltitel ohne weitere Anfrage", async () => {
     const movie = { ...seerrFixture<Record<string, unknown>>("movie"), id: 42, title: "Dune Deutsch" };
     const tv = w3Tv({ originalLanguage: "en" });
@@ -1496,7 +1512,7 @@ describe("Seerr: Sprache und Episoden", () => {
     expect(film).toMatchObject({ id: "42", kind: "movie", title: "Dune Deutsch" });
     expect(series).toMatchObject({ id: "42", kind: "series", title: "Serie Deutsch" });
     expect(episodes.map((episode) => episode.title)).toEqual(["Deutsch 1", "Deutsch 2", "Deutsch 3", "Deutsch 4", "Deutsch 5"]);
-    expect(calls.map((call) => new URL(call.url).searchParams.get("language"))).toEqual(["de-DE", "de-DE", "de-DE"]);
+    expect(calls.map((call) => new URL(call.url).searchParams.get("language"))).toEqual(["de-DE", "de-DE", "de"]);
     expect(calls.filter((call) => new URL(call.url).pathname.includes("/season/"))).toHaveLength(1);
   });
 
@@ -1553,7 +1569,7 @@ describe("Seerr: Sprache und Episoden", () => {
       const language = request.searchParams.get("language");
       if (request.pathname === "/api/v1/tv/42") return json(details);
       if (request.pathname === "/api/v1/tv/42/season/1") {
-        return json(language === "de-DE" ? initial : language === "ja" ? japanese : english);
+        return json(language === "de" ? initial : language === "ja" ? japanese : english);
       }
       return json({}, 404);
     });
@@ -1571,7 +1587,7 @@ describe("Seerr: Sprache und Episoden", () => {
     ]);
     expect(
       calls.filter((call) => new URL(call.url).pathname.includes("/season/")).map((call) => new URL(call.url).searchParams.get("language")),
-    ).toEqual(["de-DE", "ja", "en"]);
+    ).toEqual(["de", "ja", "en"]);
     expect(JSON.stringify(result)).not.toContain("Folge 2");
     expect(JSON.stringify(result)).not.toContain("W3-PRIVATE");
   });
@@ -1588,7 +1604,7 @@ describe("Seerr: Sprache und Episoden", () => {
       const request = new URL(url);
       if (request.pathname === "/api/v1/tv/42") return json(details);
       if (request.pathname === "/api/v1/tv/42/season/1") {
-        return json(request.searchParams.get("language") === "de-DE" ? initial : english);
+        return json(request.searchParams.get("language") === "de" ? initial : english);
       }
       return json({}, 404);
     });
@@ -1599,7 +1615,7 @@ describe("Seerr: Sprache und Episoden", () => {
     expect(result.every((episode) => episode.title === undefined)).toBe(true);
     expect(
       calls.filter((call) => new URL(call.url).pathname.includes("/season/")).map((call) => new URL(call.url).searchParams.get("language")),
-    ).toEqual(["de-DE", "en"]);
+    ).toEqual(["de", "en"]);
   });
 
   it("lädt nur Staffel null und bevorzugt geprüfte Specials gegenüber veralteten Übersichtsangaben", async () => {

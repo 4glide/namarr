@@ -576,6 +576,12 @@ test("Seerr: zweisprachige Auswahl, manuelle Freigabe, Ausführung, Verlauf und 
     await page.getByRole("button", { name: "Vorschau erstellen" }).click();
     await page.waitForURL(/\/rename\?job=\d+/);
     await expect(page.getByRole("grid")).toBeVisible();
+    const usesGerman = (request: RecordedRequest) =>
+      new URLSearchParams(request.query).get("language") === (request.path.includes("/season/") ? "de" : "de-DE");
+    await expect(page.getByText("Severance English", { exact: false }).first()).toBeVisible();
+    const searches = requests.filter((request) => request.path.endsWith("/search"));
+    expect(searches.length).toBeGreaterThanOrEqual(2);
+    expect(searches.every((request) => new URLSearchParams(request.query).get("language") === "en-US")).toBe(true);
     // The job explicitly chooses German while the installation default remains English.
     await page.getByLabel("Sprache", { exact: true }).selectOption("de-DE");
     requests = [];
@@ -589,7 +595,7 @@ test("Seerr: zweisprachige Auswahl, manuelle Freigabe, Ausführung, Verlauf und 
     await expect(page.getByText("Zwei auf Deutsch", { exact: false }).first()).toBeVisible();
     const germanRequests = requests.filter((request) => request.path.includes("/api/v1/"));
     expect(germanRequests.length).toBeGreaterThan(0);
-    expect(germanRequests.every((request) => request.query.includes("language=de-DE"))).toBe(true);
+    expect(germanRequests.every(usesGerman)).toBe(true);
 
     await page.goto("/settings");
     await expect(page.getByLabel("Sprache der Titel")).toHaveValue("en-US");
@@ -609,9 +615,7 @@ test("Seerr: zweisprachige Auswahl, manuelle Freigabe, Ausführung, Verlauf und 
       .click();
     await expect(seriesDialog).toBeHidden();
     await expect(page.getByRole("heading", { name: /S02E02 · Zwei auf Deutsch/ })).toBeVisible();
-    expect(
-      requests.filter((request) => request.path.includes("/api/v1/")).every((request) => request.query.includes("language=de-DE")),
-    ).toBe(true);
+    expect(requests.filter((request) => request.path.includes("/api/v1/")).every(usesGerman)).toBe(true);
 
     // Selecting the incomplete current match with approve:true must not release the hold.
     const doubleRow = page.getByRole("row").filter({ hasText: path.basename(sources.double) });

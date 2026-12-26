@@ -228,9 +228,11 @@ export class SeerrLocalization {
     seriesId: string,
     showId: number,
     season: number,
-    language: string,
+    locale: string,
     details: SeerrTvDetails,
   ): Promise<SeerrSeasonProjection | undefined> {
+    // Seerr 3.5.2 returns English episode names for de-DE. Use the same short code for the request and its cache key.
+    const language = languageGroup(locale);
     const cacheScope: SeerrCacheScope = {
       operation: "season",
       kind: "season",
